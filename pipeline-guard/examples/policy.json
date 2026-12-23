@@ -1,0 +1,16 @@
+{
+  "connection": "crm-to-warehouse",
+  "budget": {
+    "max_records_per_run": 2000000,
+    "max_cost_per_month": 500,
+    "price_per_million_records": 15
+  },
+  "schema": {
+    "on_new_field": "warn",
+    "on_type_change": "quarantine",
+    "on_missing_field": "block",
+    "max_quarantine_ratio": 0.01
+  },
+  "volume": { "min_ratio": 0.5, "max_ratio": 5, "min_history": 3 },
+  "privacy": { "*.email": "hash", "users.password": "drop" }
+}

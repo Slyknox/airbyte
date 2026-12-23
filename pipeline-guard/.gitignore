@@ -1,0 +1,3 @@
+.pipeline-guard/
+.pytest_cache/
+dist/

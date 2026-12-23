@@ -1,0 +1,33 @@
+name: Pipeline Guard Tests
+
+on:
+  push:
+    paths:
+      - "pipeline-guard/**"
+      - ".github/workflows/pipeline-guard-tests.yml"
+  pull_request:
+    paths:
+      - "pipeline-guard/**"
+      - ".github/workflows/pipeline-guard-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test on Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - name: Checkout Airbyte
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+
+      - name: Run tests
+        run: uv run --no-project --python ${{ matrix.python }} --with './pipeline-guard[dev]' pytest pipeline-guard
