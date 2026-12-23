@@ -31,6 +31,37 @@ Use one `--state-dir` per connection.
 | 3 | Blocked. At least one checkpoint was withheld. |
 | 4 | The destination failed. |
 
+## Use it inside Airbyte
+
+Build a gated version of the destination image you already use. Airbyte then runs it like any other destination.
+
+```bash
+docker build --build-arg DESTINATION_IMAGE=airbyte/destination-postgres:3.0.24 -t destination-postgres-gated:3.0.24 .
+```
+
+1. Make the image available to your cluster, for example by pushing it to your own registry.
+2. Give connectors a disk that outlives a sync. In the Airbyte Helm values set `global.jobs.kube.localVolume.enabled: true`, and create
+   a claim named `airbyte-local-pvc` in Airbyte's namespace.
+3. In Airbyte, add the image as a custom destination and point connections at it.
+
+When a sync is blocked, Airbyte shows it as failed with the reason. It retries only when a second attempt can help, which is when
+records were lost or damaged on the way. Overwrite syncs are held until everything has passed, so the old table stays as it was.
+
+Without step 2 the gate still runs, but remembers nothing: the checks that need history are off, and one invalid record blocks its
+stream because there is nowhere safe to put it.
+
+These environment variables are all optional. Set them with `ENV` in an image built on the gated one:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PIPELINE_GATE_HOLD_RUN` | `auto` | `auto` holds overwrite syncs. `always` and `never` also work. |
+| `PIPELINE_GATE_STATE_ROOT` | `/local/pipeline-gate` | Where history, quarantine and receipts are kept, one directory per connection |
+| `PIPELINE_GATE_CONTRACT` | `contract.json` in the connection's directory | Contract to apply |
+| `PIPELINE_GATE_CONNECTION` | Derived | Name of the connection's directory |
+
+Airbyte does not tell most destinations which connection they serve. The gate therefore recognises a connection by the destination's
+settings, leaving out credentials, and its set of streams. Adding or removing a stream starts a new history.
+
 ## What it checks
 
 | Check | Result | Needs history |
@@ -92,11 +123,20 @@ and without the gate. After five good syncs of 2,000 users, each fault is inject
 | 1% of records mistyped | 0, 2,000 including the bad ones | 0, 1,980 and 20 in quarantine |
 
 "Without gate" means the two connectors piped together, not the full Airbyte platform, which has checks of its own.
+
+`evidence/run_image.py` repeats this with the plain and gated `destination-postgres:3.0.24` images and a real Postgres. The gated
+image gives the same results as above. The plain image differs in one case: it notices the 300 lost records and exits with 1, but
+only after it has replaced the table with the 1,700 that arrived.
+
 `evidence/bench.py` measures about 76,000 records per second (34 MB/s) on one core with 20-field records.
 
 ## Limits
 
-- Not tested inside the Airbyte platform, in a container image, or with any connectors besides the two above.
+- Tested only with `source-faker`, `destination-duckdb` and `destination-postgres`. The test inside the Airbyte platform
+  (`evidence/run_platform.py`) has not completed yet.
+- Refuses connections that move records over sockets (`DATA_CHANNEL_MEDIUM=SOCKET`), because it cannot see those records.
+- Two connections with the same destination settings and the same streams share one history and cannot run at the same time.
+- A held sync is buffered in memory and then on the container's temporary disk, so it needs room for the whole sync.
 - `reconcile` needs row counts that you query yourself.
 - The receipt log detects edits, not removal of the newest entries or a full rewrite by someone with write access.
 - Quarantine is not deduplicated. If a run fails after quarantining records, the next run can quarantine them again.

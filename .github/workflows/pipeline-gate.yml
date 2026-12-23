@@ -23,3 +23,13 @@ jobs:
       - run: pip install pytest ./pipeline-gate
       - run: python -m pytest -q
         working-directory: pipeline-gate
+
+  image:
+    runs-on: ubuntu-latest
+    env:
+      PLAIN: airbyte/destination-postgres:3.0.24
+      GATED: destination-postgres-gated:3.0.24
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --build-arg DESTINATION_IMAGE="$PLAIN" -t "$GATED" pipeline-gate
+      - run: python3 pipeline-gate/evidence/run_image.py --source airbyte/source-faker:7.2.2 --plain "$PLAIN" --gated "$GATED"

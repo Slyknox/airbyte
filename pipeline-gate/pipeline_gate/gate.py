@@ -22,6 +22,8 @@ from pipeline_gate.store import HISTORY_LIMIT, Store, canonical, expected_fill, 
 
 SPOOL_BYTES = 32 * 1024 * 1024
 MAX_FINDINGS = 25
+# Travels with a checkpoint through the destination, which must echo properties it does not know (Airbyte depends on that too).
+QUARANTINED = "pipeline_gate_quarantined"
 
 
 class DownstreamClosed(RuntimeError):
@@ -30,6 +32,30 @@ class DownstreamClosed(RuntimeError):
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def discount(line: bytes, quarantined: int) -> bytes:
+    """Destinations count records against sourceStats and fail on a difference, so they must be told what they will be sent."""
+    message = json.loads(line)
+    state = message["state"]
+    state["sourceStats"]["recordCount"] -= quarantined
+    state[QUARANTINED] = quarantined
+    return json.dumps(message).encode() + b"\n"
+
+
+def restore(line: bytes) -> bytes:
+    """Undoes `discount` on an acknowledged checkpoint and reports the difference in the field Airbyte has for it."""
+    if QUARANTINED.encode() not in line:
+        return line
+    message = json.loads(line)
+    state = message["state"]
+    quarantined = state.pop(QUARANTINED)
+    source = state["sourceStats"]
+    landed = state.setdefault("destinationStats", {})
+    landed.setdefault("recordCount", source["recordCount"])
+    landed["rejectedRecordCount"] = landed.get("rejectedRecordCount", 0) + quarantined
+    source["recordCount"] += quarantined
+    return json.dumps(message).encode() + b"\n"
 
 
 def _json_type(value: Any) -> str:
@@ -80,10 +106,13 @@ class StreamRun:
 
 
 class Gate:
-    def __init__(self, contracts: dict[str, StreamContract], store: Store, sink: IO[bytes], learn: bool = True) -> None:
+    def __init__(
+        self, contracts: dict[str, StreamContract], store: Store, sink: IO[bytes], learn: bool = True, durable: bool = True
+    ) -> None:
         self.store = store
         self.sink = sink
         self.learn = learn
+        self.durable = durable
         self.baseline = store.load_baseline()
         self.streams = {k: StreamRun(c, self.baseline.get(k, [])) for k, c in contracts.items()}
         self.run_id = uuid.uuid4().hex
@@ -199,9 +228,10 @@ class Gate:
                     self._block(run, "shared_checkpoint", "another stream under the same checkpoint was blocked")
                 run.checkpoints_withheld += 1
             return
+        quarantined = sum(r.batch.received - r.batch.valid for r in covered)
         for run in covered:
             self._release(run)
-        self._send(line, flush=True)
+        self._send(discount(line, quarantined) if quarantined and claimed is not None else line, flush=True)
         for run in covered:
             run.checkpoints_released += 1
 
@@ -251,6 +281,9 @@ class Gate:
                 self._block(run, "unknown_field", f"{name} ({kind}) is not in the catalog")
             elif policy["on_unknown_field"] == "warn":
                 run.note("warn", "unknown_field", f"{name} ({kind}) is not in the catalog, so destinations will drop it")
+        if invalid and not self.durable:
+            self._block(run, "quarantine_unavailable", f"{invalid} invalid records, and there is no durable place to quarantine them")
+            return
         if batch.received >= policy["min_records"]:
             rate = invalid / batch.received
             if rate > policy["max_invalid_rate"]:

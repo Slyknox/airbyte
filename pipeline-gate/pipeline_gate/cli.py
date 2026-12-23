@@ -4,61 +4,33 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
-from typing import IO, Any, Optional
+from typing import Any, Optional
 
+from pipeline_gate import connector
 from pipeline_gate.contract import ContractError, compile_contract
-from pipeline_gate.gate import SPOOL_BYTES, Gate, now
+from pipeline_gate.gate import now
+from pipeline_gate.runner import BLOCKED, OK, USAGE, deliver, exit_code, load_json, run_env, run_gate, summary
 from pipeline_gate.store import Store, StoreError
-
-
-OK, USAGE, BLOCKED, DOWNSTREAM = 0, 2, 3, 4
 
 
 def log(text: str) -> None:
     print(f"pipeline-gate: {text}", file=sys.stderr)
 
 
-def _load(path: Optional[str]) -> Any:
-    if path is None:
-        return None
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError) as e:
-        raise ContractError(f"cannot read {path}: {e}") from e
-
-
-def _summarise(receipt: dict[str, Any]) -> None:
-    for key, s in receipt["streams"].items():
-        log(f"{key}: received {s['received']}, delivered {s['delivered']}, quarantined {s['quarantined']}, withheld {s['withheld']}")
-        for f in s["findings"]:
-            log(f"  {f['severity']}: {f['check']}: {f['detail']}")
-    for key, count in receipt["unknown_streams"].items():
-        log(f"{key}: {count} records for a stream that is not in the catalog were not forwarded")
-    log(f"verdict {receipt['verdict']}, waiting mostly on {receipt['bottleneck']} {receipt['seconds']}")
-
-
-def _exit_code(receipt: dict[str, Any]) -> int:
-    return {"passed": OK, "blocked": BLOCKED}.get(receipt["verdict"], DOWNSTREAM)
-
-
-def _run_gate(args: argparse.Namespace, catalog_path: str, sink: IO[bytes], store: Store) -> dict[str, Any]:
-    contracts, skipped = compile_contract(_load(catalog_path), _load(args.contract))
-    for item in skipped:
-        log(f"warning: schema keyword not enforced: {item}")
-    receipt = Gate(contracts, store, sink, learn=not args.no_learn).run(sys.stdin.buffer)
-    _summarise(receipt)
-    return receipt
+def _report(receipt: dict[str, Any]) -> None:
+    for line in summary(receipt):
+        log(line)
 
 
 def cmd_filter(args: argparse.Namespace) -> int:
     store = Store(Path(args.state_dir))
     with store.lock():
-        return _exit_code(_run_gate(args, args.catalog, sys.stdout.buffer, store))
+        receipt = run_gate(sys.stdout.buffer, args.catalog, store, args.contract, log, learn=not args.no_learn)
+    _report(receipt)
+    return exit_code(receipt)
 
 
 def cmd_wrap(args: argparse.Namespace) -> int:
@@ -67,45 +39,17 @@ def cmd_wrap(args: argparse.Namespace) -> int:
     if not command:
         raise ContractError("wrap needs a destination command after --")
     if "write" not in command:
-        return subprocess.run(command, check=False).returncode
-    if "--catalog" not in command[:-1]:
-        raise ContractError("the destination command has no --catalog")
-    catalog = command[command.index("--catalog") + 1]
+        return subprocess.run(command, check=False, env=run_env()).returncode
     store = Store(Path(args.state_dir))
     with store.lock():
-        if args.hold_run:
-            with tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES) as held:
-                receipt = _run_gate(args, catalog, held, store)
-                if receipt["verdict"] != "passed":
-                    log("destination was not started")
-                    return _exit_code(receipt)
-                held.seek(0)
-                child = subprocess.Popen(command, stdin=subprocess.PIPE)
-                assert child.stdin
-                try:
-                    shutil.copyfileobj(held, child.stdin)
-                    child.stdin.close()
-                except BrokenPipeError:
-                    log("destination stopped reading")
-                    child.wait()
-                    return DOWNSTREAM
-                return DOWNSTREAM if child.wait() else OK
-        child = subprocess.Popen(command, stdin=subprocess.PIPE)
-        assert child.stdin
-        try:
-            receipt = _run_gate(args, catalog, child.stdin, store)
-        finally:
-            try:
-                child.stdin.close()
-            except BrokenPipeError:
-                pass
-            status = child.wait()
-        return _exit_code(receipt) or (DOWNSTREAM if status else OK)
+        code, receipt = deliver(command, store, args.contract, hold=args.hold_run, log=log, learn=not args.no_learn)
+    _report(receipt)
+    return code
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
     """Re-checks quarantined records against the current contract and prints the ones that now pass."""
-    contracts, _ = compile_contract(_load(args.catalog), _load(args.contract))
+    contracts, _ = compile_contract(load_json(args.catalog), load_json(args.contract))
     store = Store(Path(args.state_dir))
     with store.lock():
         remaining, released = [], 0
@@ -127,7 +71,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
     """Compares what the gate delivered with what the destination holds. A destination can report success and still lose rows."""
-    counts = _load(args.counts)
+    counts = load_json(args.counts)
     if not isinstance(counts, dict) or not all(isinstance(v, int) and not isinstance(v, bool) for v in counts.values()):
         raise ContractError("counts must be a JSON object of stream name to integer row count")
     store = Store(Path(args.state_dir))
@@ -225,6 +169,10 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["connector"]:
+        # Everything after this belongs to the destination, so argparse must not see it.
+        return connector.main(argv[1:])
     args = parser().parse_args(argv)
     try:
         return args.fn(args)
