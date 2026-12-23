@@ -157,26 +157,3 @@ def test_connection_is_recognised_by_where_its_data_goes(image):
     assert connector.connection_name({}, config, catalog("users")) != name
     assert image.write([rec(1), state(1, count=1)], AIRBYTE_CONNECTION_ID="")[0] == 0
     assert [p.name.startswith("auto-") for p in (image.tmp / "volume").iterdir()] == [True]
-
-
-def test_missing_generations_come_from_the_job():
-    def generations(mode, job, **given):
-        c = catalog("users", mode=mode)
-        c["streams"][0] |= given
-        connector.add_generations(c, job)
-        s = c["streams"][0]
-        return s.get("generation_id"), s.get("minimum_generation_id"), s.get("sync_id")
-
-    assert generations("overwrite", "7") == generations("overwrite", "7", generation_id=None)
-    current, minimum, sync = generations("overwrite", "7")
-    assert current == minimum > 0 and sync == 7
-    assert generations("overwrite", "8")[0] > current
-    assert generations("append_dedup", "7") == (0, 0, 7)
-    assert generations("overwrite", "7", generation_id=3, minimum_generation_id=0, sync_id=9) == (3, 0, 9), "Airbyte's own IDs win"
-    assert generations("overwrite", "") == (None, None, None)
-
-
-def test_destination_receives_the_completed_catalog(image):
-    image.script.write_text("import sys; sys.stdin.read(); open(sys.argv[1], 'w').write(open(sys.argv[-1]).read())")
-    assert image.write([rec(1), state(1)], mode="overwrite", WORKER_JOB_ID="7")[0] == 0
-    assert json.loads(image.landed.read_text())["streams"][0]["sync_id"] == 7

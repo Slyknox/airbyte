@@ -26,8 +26,6 @@ DEFAULT_STATE_ROOT = "/local/pipeline-gate"
 # A second attempt can succeed only when the data was damaged on the way. Airbyte does not retry a config_error.
 RETRYABLE = {"source_count", "damaged_message"}
 CREDENTIAL = re.compile(r"passw|secret|token|credential|private|api_?key|access_?key", re.IGNORECASE)
-# Keeps generated IDs apart from Airbyte's own, which count up from 1: a table that carries the ID of the running sync is appended to.
-GENERATION_BASE = 1_000_000_000
 
 
 def emit(message: dict[str, Any]) -> None:
@@ -71,20 +69,6 @@ def without_credentials(value: Any) -> Any:
     return [without_credentials(v) for v in value] if isinstance(value, list) else value
 
 
-def add_generations(catalog: dict[str, Any], job: str) -> bool:
-    """Airbyte sends no generation IDs to custom connectors, and newer destinations do not start without them.
-
-    The job ID serves: it is the same for every attempt of a job, so a retry continues the table that the first attempt began, and
-    it is new for every job, so the next overwrite replaces that table. Returns whether anything was added.
-    """
-    missing = [s for s in catalog["streams"] if s.get("generation_id") is None] if job.isdigit() else []
-    for stream in missing:
-        overwrites = str(stream.get("destination_sync_mode", "")).startswith("overwrite")
-        generation = GENERATION_BASE + int(job) if overwrites else 0
-        stream |= {"generation_id": generation, "minimum_generation_id": generation, "sync_id": int(job)}
-    return bool(missing)
-
-
 def should_hold(setting: str, catalog: dict[str, Any]) -> bool:
     """Overwrite syncs are held in full by default, because some destinations drop the old table as soon as they start."""
     if setting not in ("auto", "always", "never"):
@@ -111,22 +95,17 @@ def write(command: list[str], environ: dict[str, str]) -> int:
     if environ.get("DATA_CHANNEL_MEDIUM", "STDIO").upper() == "SOCKET":
         # Records would go from source to destination over sockets, past the gate.
         raise ContractError("this connection moves records over sockets, which the gate cannot check")
-    catalog_path = option(command, "--catalog")
-    catalog = load_json(catalog_path)
+    catalog = load_json(option(command, "--catalog"))
     hold = should_hold(environ.get("PIPELINE_GATE_HOLD_RUN", "auto"), catalog)
     root = Path(environ.get("PIPELINE_GATE_STATE_ROOT", DEFAULT_STATE_ROOT))
     durable = on_volume(root)
     with tempfile.TemporaryDirectory() as scratch:
-        if add_generations(catalog, environ.get("WORKER_JOB_ID", "")):
-            completed = Path(scratch, "catalog.json")
-            completed.write_text(json.dumps(catalog))
-            command = [str(completed) if a == catalog_path else a for a in command]
         if durable:
             directory = root / connection_name(environ, load_json(option(command, "--config")), catalog)
             if not directory.exists():
                 emit_log("INFO", f"first sync seen for this destination and set of streams, learning in {directory}")
         else:
-            directory = Path(scratch, "state")
+            directory = Path(scratch)
             emit_log(
                 "WARN",
                 f"{root} is not on a mounted volume, so nothing is remembered between syncs: checks that need history are off, "

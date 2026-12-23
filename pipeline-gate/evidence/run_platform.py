@@ -1,14 +1,17 @@
 """Runs the same syncs through a plain and a gated destination inside a real Airbyte, injecting the same faults into both.
 
+The gated image runs as another version of the built-in destination, so all plain syncs run first. The original version is put back
+at the end. Do not use an Airbyte that has other connections to the same kind of destination.
+
     python evidence/run_platform.py --api http://localhost:8001 --kubectl "kubectl" \
-        --source gate-evidence/source:1 --plain airbyte/destination-postgres:3.0.24 --gated destination-postgres-gated:3.0.24
+        --source gate-evidence/source:1 --plain airbyte/destination-postgres:3.0.24 --gated airbyte/destination-postgres:3.0.24-gated
 
 Needs an Airbyte with `global.jobs.kube.localVolume.enabled: true`, an `airbyte-local-pvc` claim in its namespace, login turned off,
 and the three images available to the cluster. Build the source with:
 
     docker build -t gate-evidence/source:1 -f evidence/platform_source.Dockerfile evidence
 
-Takes about ten minutes, because every sync starts new pods. Exits non-zero if any expectation fails.
+Takes about fifteen minutes, because every sync starts new pods. Exits non-zero if any expectation fails.
 """
 
 from __future__ import annotations
@@ -83,6 +86,14 @@ def main() -> int:
                 return d["destinationDefinitionId"]
         raise SystemExit(f"{image} is not the version of a destination that this Airbyte ships with")
 
+    definition = built_in(args.plain)
+    if args.gated.rsplit(":", 1)[0] != args.plain.rsplit(":", 1)[0]:
+        raise SystemExit("the gated image must differ from the plain one only in its tag")
+
+    def use(image: str) -> None:
+        tag = image.rsplit(":", 1)[1]
+        api.call("destination_definitions/update", destinationDefinitionId=definition, workspaceId=workspace, dockerImageTag=tag)
+
     def source_config(fault: str) -> dict:
         return {"count": USERS, "seed": 7, "records_per_slice": 500, "parallelism": 1, "fault": fault}
 
@@ -99,8 +110,6 @@ def main() -> int:
         for label in ("plain", "gated")
     }
 
-    # The gated image is added the way a user would add it: as a custom destination.
-    definitions = {"plain": built_in(args.plain), "gated": custom("destination", args.gated)}
     connections = {}
     for label, source in sources.items():
         found = api.call("sources/discover_schema", sourceId=source, disable_cache=True)
@@ -112,7 +121,7 @@ def main() -> int:
             "destinations/create",
             name=f"{name} {label}",
             workspaceId=workspace,
-            destinationDefinitionId=definitions[label],
+            destinationDefinitionId=definition,
             connectionConfiguration={
                 **config,
                 "ssl": False,
@@ -132,50 +141,47 @@ def main() -> int:
             status="active",
         )["connectionId"]
 
-    def sync(fault: str) -> dict[str, dict]:
-        for label, source in sources.items():
-            api.call("sources/update", sourceId=source, name=f"{name} {label}", connectionConfiguration=source_config(fault))
-        jobs = {label: api.call("connections/sync", connectionId=c)["job"]["id"] for label, c in connections.items()}
-        results = {}
-        for label, job in jobs.items():
-            while (info := api.call("jobs/get_without_logs", id=job))["job"]["status"] in ("pending", "running", "incomplete"):
-                time.sleep(3)
-            attempts = [a.get("attempt", a) for a in info["attempts"]]
-            query = f"select count(*) || ' ' || count(email) from {label}.users"
-            command = [*kubectl, "exec", name, "--", "psql", "-U", "postgres", "-Atc", query]
-            counted = subprocess.run(command, capture_output=True, text=True).stdout.split()
-            failures = [f for a in attempts for f in (a.get("failureSummary") or {}).get("failures", [])]
-            results[label] = {
-                "status": info["job"]["status"],
-                "rows": tuple(map(int, counted)),
-                "attempts": len(attempts),
-                "stats": attempts[-1].get("totalStats"),
-                "told": [f"{f.get('failureOrigin')}/{f.get('failureType')}: {f.get('externalMessage')}" for f in failures],
-            }
-        return results
+    def sync(label: str, fault: str) -> dict[str, Any]:
+        api.call("sources/update", sourceId=sources[label], name=f"{name} {label}", connectionConfiguration=source_config(fault))
+        job = api.call("connections/sync", connectionId=connections[label])["job"]["id"]
+        while (info := api.call("jobs/get_without_logs", id=job))["job"]["status"] in ("pending", "running", "incomplete"):
+            time.sleep(2)
+        attempts = [a.get("attempt", a) for a in info["attempts"]]
+        # The sync ID tells rows of this job from identical rows that an earlier job left behind.
+        query = f"select count(*), count(email), count(*) filter (where _airbyte_meta->>'sync_id' = '{job}') from {label}.users"
+        command = [*kubectl, "exec", name, "--", "psql", "-U", "postgres", "-At", "-F", " ", "-c", query]
+        rows, emails, new = map(int, subprocess.run(command, capture_output=True, text=True, check=True).stdout.split())
+        failures = [f for a in attempts for f in (a.get("failureSummary") or {}).get("failures", [])]
+        told = [f"{f.get('failureOrigin')}/{f.get('failureType')}: {f.get('externalMessage')}" for f in failures]
+        return {"result": (info["job"]["status"], len(attempts), rows, emails, new), "told": told, "stats": attempts[-1].get("totalStats")}
 
-    for _ in range(5):
-        results = sync("no fault")
-        assert all((r["status"], r["rows"]) == ("succeeded", (USERS, USERS)) for r in results.values()), results
+    lost = "300 records lost in transit"
+    good = ("succeeded", 1, USERS, USERS, USERS)
+    outcomes: dict[str, dict[str, dict]] = {"plain": {}, "gated": {}}
+    try:
+        for label in connections:
+            use(getattr(args, label))
+            for _ in range(5 if label == "gated" else 1):
+                assert (outcome := sync(label, "no fault"))["result"] == good, outcome
+            for fault, *_ in CASES:
+                outcomes[label][fault] = sync(label, fault)
+                print(f"{label}: {fault}: {outcomes[label][fault]}", file=sys.stderr, flush=True)
+    finally:
+        use(args.plain)
 
     wrong = 0
-    print("| Fault | Plain: job, attempts, rows, rows with email | Gated: job, attempts, rows, rows with email | As expected |")
-    print("| --- | --- | --- | --- |")
-    detail = []
-    for fault, _, plain_rows, gated_rows, gate_code in CASES:
-        results = sync(fault)
-        gated = results["gated"]
-        lost = fault == "300 records lost in transit"
-        if lost:  # Airbyte retries, and the retry gets everything.
-            good = (gated["status"], gated["attempts"], gated["rows"]) == ("succeeded", 2, (USERS, USERS))
+    print("Job status, attempts, rows, rows with email, rows written by this job\n")
+    print("| Fault | Plain | Gated | As expected |\n| --- | --- | --- | --- |")
+    for fault, _, (plain_rows, plain_emails), (gated_rows, gated_emails), gate_code in CASES:
+        plain, gated = (outcomes[label][fault]["result"] for label in ("plain", "gated"))
+        if fault == lost:  # Airbyte retries by itself, and the source sends everything the second time.
+            expected = plain[1:] == gated[1:] == (2, USERS, USERS, USERS) and gated[0] == "succeeded"
         else:
-            good = results["plain"]["rows"] == plain_rows and gated["rows"] == gated_rows and gated["attempts"] == 1
-            good = good and gated["status"] == ("failed" if gate_code else "succeeded")
-        wrong += not good
-        cells = [f"{r['status']}, {r['attempts']}, {r['rows'][0]}, {r['rows'][1]}" for r in results.values()]
-        print(f"| {fault} | {cells[0]} | {cells[1]} | {'yes' if good else 'NO'} |", flush=True)
-        detail += [f"{fault} / {label}: {json.dumps(r['told'])} {json.dumps(r['stats'])}" for label, r in results.items()]
-    print("\nWhat Airbyte shows:\n" + "\n".join(detail))
+            blocked = ("failed", 1, gated_rows, gated_emails, 0)
+            passed = ("succeeded", 1, gated_rows, gated_emails, gated_rows)
+            expected = plain == ("succeeded", 1, plain_rows, plain_emails, plain_rows) and gated == (blocked if gate_code else passed)
+        wrong += not expected
+        print(f"| {fault} | {', '.join(map(str, plain))} | {', '.join(map(str, gated))} | {'yes' if expected else 'NO'} |")
     subprocess.run([*kubectl, "delete", "pod,service", name], check=False, capture_output=True)
     return 1 if wrong else 0
 

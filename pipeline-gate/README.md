@@ -33,16 +33,21 @@ Use one `--state-dir` per connection.
 
 ## Use it inside Airbyte
 
-Build a gated version of the destination image you already use. Airbyte then runs it like any other destination.
+Build a gated version of the destination image you already use. Keep its name and change only the tag.
 
 ```bash
-docker build --build-arg DESTINATION_IMAGE=airbyte/destination-postgres:3.0.24 -t destination-postgres-gated:3.0.24 .
+docker build --build-arg DESTINATION_IMAGE=airbyte/destination-postgres:3.0.24 -t airbyte/destination-postgres:3.0.24-gated .
 ```
 
-1. Make the image available to your cluster, for example by pushing it to your own registry.
+1. Make the image available to your cluster under that name, for example through the private registry that Airbyte pulls from.
 2. Give connectors a disk that outlives a sync. In the Airbyte Helm values set `global.jobs.kube.localVolume.enabled: true`, and create
    a claim named `airbyte-local-pvc` in Airbyte's namespace.
-3. In Airbyte, add the image as a custom destination and point connections at it.
+3. In Airbyte's settings, change the version of the built-in destination to the new tag. This gates every connection to that kind of
+   destination.
+
+**Do not add the image as a custom destination.** Airbyte sends custom destinations neither generation IDs nor the message that a
+stream is complete. Current destinations such as Postgres do not start without the first, and without the second they never replace
+the table on an overwrite sync. This is true of the plain image as well.
 
 When a sync is blocked, Airbyte shows it as failed with the reason. It retries only when a second attempt can help, which is when
 records were lost or damaged on the way. Overwrite syncs are held until everything has passed, so the old table stays as it was.
