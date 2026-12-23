@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from pipeline_gate.contract import ContractError
+from pipeline_gate.contract import ContractError, sync_mode
 from pipeline_gate.runner import BLOCKED, USAGE, deliver, load_json, option, run_env, summary
 from pipeline_gate.store import Store, StoreError
 
@@ -74,7 +74,7 @@ def should_hold(setting: str, catalog: dict[str, Any]) -> bool:
     if setting not in ("auto", "always", "never"):
         raise ContractError(f"PIPELINE_GATE_HOLD_RUN must be auto, always or never, not {setting}")
     if setting == "auto":
-        return any(str(s.get("destination_sync_mode", "")).startswith("overwrite") for s in catalog.get("streams", []))
+        return any(sync_mode(s).startswith("overwrite") for s in catalog.get("streams", []))
     return setting == "always"
 
 

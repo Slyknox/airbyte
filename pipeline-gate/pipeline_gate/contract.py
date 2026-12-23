@@ -185,6 +185,18 @@ class StreamContract:
     known: frozenset[str] = field(default_factory=frozenset)
 
 
+def sync_mode(configured: dict[str, Any]) -> str:
+    """The destination sync mode, with replacing syncs always named overwrite.
+
+    Airbyte calls them "append" for destinations that support refreshes. There, a minimum generation above zero is what tells the
+    destination to replace the table.
+    """
+    mode = str(configured.get("destination_sync_mode") or "append")
+    if (configured.get("minimum_generation_id") or 0) > 0 and not mode.startswith("overwrite"):
+        return "overwrite_dedup" if mode.endswith("dedup") else "overwrite"
+    return mode
+
+
 def _merge_policy(base: dict[str, Any], override: dict[str, Any], where: str) -> dict[str, Any]:
     for name, value in override.items():
         if name not in POLICY_DEFAULTS:
@@ -252,9 +264,7 @@ def _build_stream(configured: dict[str, Any], base: dict[str, Any], spec: dict[s
         return None
 
     # A schema that declares no properties accepts anything, so nothing in it can be "unknown".
-    return StreamContract(
-        key, configured.get("destination_sync_mode", "append"), policy, tuple(properties), validate, frozenset(properties)
-    )
+    return StreamContract(key, sync_mode(configured), policy, tuple(properties), validate, frozenset(properties))
 
 
 def compile_contract(catalog: Any, contract: Optional[Any] = None) -> tuple[dict[str, StreamContract], list[str]]:

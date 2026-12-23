@@ -7,6 +7,7 @@ import time
 
 import pytest
 from test_gate import catalog, rec, state, status
+from test_gate import catalog as streams
 
 from pipeline_gate import connector
 from pipeline_gate.store import Store
@@ -42,9 +43,9 @@ class Image:
         code = f"import sys; from pipeline_gate import connector as c; c.on_volume = lambda p: {durable}; sys.exit(c.main(sys.argv[1:]))"
         return [sys.executable, "-c", code, *args]
 
-    def write(self, messages, mode="append", durable=True, **env):
+    def write(self, messages, mode="append", durable=True, catalog=None, **env):
         path, config = self.tmp / "catalog.json", self.tmp / "config.json"
-        path.write_text(json.dumps(catalog("users", mode=mode)))
+        path.write_text(json.dumps(catalog or streams("users", mode=mode)))
         config.write_text(json.dumps({"host": "db", "password": "p"}))
         self.landed.unlink(missing_ok=True)
         done = subprocess.run(
@@ -157,3 +158,16 @@ def test_connection_is_recognised_by_where_its_data_goes(image):
     assert connector.connection_name({}, config, catalog("users")) != name
     assert image.write([rec(1), state(1, count=1)], AIRBYTE_CONNECTION_ID="")[0] == 0
     assert [p.name.startswith("auto-") for p in (image.tmp / "volume").iterdir()] == [True]
+
+
+@pytest.mark.parametrize("minimum,code,held", [(4, 3, True), (0, 0, False)])
+def test_replacing_sync_that_airbyte_calls_append(image, minimum, code, held):
+    """Airbyte's name for an overwrite to a destination that supports refreshes: append, with a minimum generation."""
+    c = catalog("users")
+    c["streams"][0] |= {"generation_id": 4, "minimum_generation_id": minimum, "sync_id": 1}
+    assert connector.should_hold("auto", c) is held
+    for i in range(5):
+        assert image.write([*(rec(j) for j in range(100)), state(i, count=100), status("COMPLETE")], catalog=c)[0] == 0
+    result, states, errors, _ = image.write([state(9, count=0), status("COMPLETE")], catalog=c)
+    assert result == code, "an empty source must not empty the table"
+    assert not held or (states == [] and "0 records, expected at least" in errors[0]["message"] and not image.landed.exists())
