@@ -133,12 +133,27 @@ and without the gate. After five good syncs of 2,000 users, each fault is inject
 image gives the same results as above. The plain image differs in one case: it notices the 300 lost records and exits with 1, but
 only after it has replaced the table with the 1,700 that arrived.
 
+`evidence/run_platform.py` repeats it inside Airbyte 2.6.1 on Kubernetes, with the same two Postgres images:
+
+| Fault | Plain | Gated |
+| --- | --- | --- |
+| None | Succeeds, 2,000 rows replaced | Succeeds, 2,000 rows replaced |
+| `email` renamed upstream | Succeeds, every email missing | Fails with the reason, previous 2,000 intact |
+| Source returns no users | Succeeds, table emptied | Fails with the reason, previous 2,000 intact |
+| 300 records lost in transit | Retried by Airbyte, 2,000 rows | Retried by Airbyte, 2,000 rows |
+| 1% of records mistyped | Succeeds, bad records loaded | Succeeds, 1,980 rows and 20 in quarantine |
+
+For lost records the gate adds nothing here except a clearer message: Airbyte and this destination already recover by themselves.
+The cluster had no internet access, so a stand-in for Airbyte's connector registry answered "not found" for the gated tag.
+
 `evidence/bench.py` measures about 76,000 records per second (34 MB/s) on one core with 20-field records.
 
 ## Limits
 
-- Tested only with `source-faker`, `destination-duckdb` and `destination-postgres`. The test inside the Airbyte platform
-  (`evidence/run_platform.py`) has not completed yet.
+- Tested only with `source-faker`, `destination-duckdb` and `destination-postgres`, on 2,000-record overwrite syncs. Inside Airbyte,
+  only version 2.6.1 and only Postgres. Incremental syncs have not been tested inside Airbyte.
+- An Airbyte upgrade may put the plain destination version back, which removes the gate without a warning. Check the version after
+  every upgrade.
 - Refuses connections that move records over sockets (`DATA_CHANNEL_MEDIUM=SOCKET`), because it cannot see those records.
 - Two connections with the same destination settings and the same streams share one history and cannot run at the same time.
 - A held sync is buffered in memory and then on the container's temporary disk, so it needs room for the whole sync.
