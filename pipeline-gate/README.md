@@ -44,6 +44,26 @@ docker build --build-arg DESTINATION_IMAGE=airbyte/destination-postgres:3.0.24 -
    a claim named `airbyte-local-pvc` in Airbyte's namespace.
 3. In Airbyte's settings, change the version of the built-in destination to the new tag. This gates every connection to that kind of
    destination.
+4. Pin that version, so that Airbyte cannot swap the plain image back in. Repeat this for each workspace.
+
+```bash
+AIRBYTE=http://localhost:8001/api/v1
+WORKSPACE=your-workspace-id
+DESTINATION=25c5221d-dce2-4163-ade9-739ef790f503  # Postgres; the definition ID of your kind of destination
+TAG=3.0.24-gated
+VERSION=$(curl -s "$AIRBYTE/actor_definition_versions/resolve" -H 'Content-Type: application/json' \
+  -d "{\"actorDefinitionId\": \"$DESTINATION\", \"actorType\": \"destination\", \"dockerImageTag\": \"$TAG\"}" | jq -r .versionId)
+curl -s "$AIRBYTE/scoped_configuration/create" -H 'Content-Type: application/json' -d "{
+  \"config_key\": \"connector_version\", \"value\": \"$VERSION\", \"description\": \"Pipeline Gate\",
+  \"resource_type\": \"actor_definition\", \"resource_id\": \"$DESTINATION\",
+  \"scope_type\": \"workspace\", \"scope_id\": \"$WORKSPACE\",
+  \"origin_type\": \"user\", \"origin\": \"00000000-0000-0000-0000-000000000000\"}"
+```
+
+If login is on, add an `Authorization: Bearer` header to both calls. A pinned destination gets no connector updates: to update, build a
+gated image from the newer version, then repeat steps 1 to 4 after deleting the old pin.
+
+Without the pin, Airbyte's updater removes the gate without a warning if it runs before the first destination of that kind exists.
 
 **Do not add the image as a custom destination.** Airbyte sends custom destinations neither generation IDs nor the message that a
 stream is complete. Current destinations such as Postgres do not start without the first, and without the second they never replace
@@ -146,14 +166,27 @@ only after it has replaced the table with the 1,700 that arrived.
 For lost records the gate adds nothing here except a clearer message: Airbyte and this destination already recover by themselves.
 The cluster had no internet access, so a stand-in for Airbyte's connector registry answered "not found" for the gated tag.
 
+An upgrade from Airbyte 2.5.0 to 2.6.1 was tested by hand, with a registry stand-in that offered a newer Postgres version, 3.0.25:
+
+| Situation | Result |
+| --- | --- |
+| Updater runs before any Postgres destination exists | **Gate removed, no warning** |
+| Upgrade, or updater run, with a Postgres destination in place | Gate kept |
+| First syncs after the upgrade: `email` renamed, then no users | Both blocked, using what was learned before the upgrade |
+| Version pinned, then the default changed to the plain 3.0.25 | Gated image still used, renamed `email` still blocked |
+| Version pinned, then the upgrade step run again | Gated image still in effect |
+
+After that upgrade no sync started, with or without the gate: Airbyte had moved its worker to a new group named `AUTO` and left the
+workspace in the old one. Setting the workspace's `dataplaneGroupId` to the `AUTO` group fixed it.
+
 `evidence/bench.py` measures about 76,000 records per second (34 MB/s) on one core with 20-field records.
 
 ## Limits
 
 - Tested only with `source-faker`, `destination-duckdb` and `destination-postgres`, on 2,000-record overwrite syncs. Inside Airbyte,
   only version 2.6.1 and only Postgres. Incremental syncs have not been tested inside Airbyte.
-- An Airbyte upgrade may put the plain destination version back, which removes the gate without a warning. Check the version after
-  every upgrade.
+- Without the pin in step 4, the gate can be removed without a warning, by Airbyte's updater or by anyone who updates the connector.
+  Only one upgrade has been tested, from 2.5.0 to 2.6.1.
 - Refuses connections that move records over sockets (`DATA_CHANNEL_MEDIUM=SOCKET`), because it cannot see those records.
 - Two connections with the same destination settings and the same streams share one history and cannot run at the same time.
 - A held sync is buffered in memory and then on the container's temporary disk, so it needs room for the whole sync.
