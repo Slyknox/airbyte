@@ -1,0 +1,31 @@
+# The console, next to a self-managed Airbyte. Replace the image with your gated destination image, which already contains it.
+#
+#   kubectl -n airbyte apply -f console.yaml
+#   kubectl -n airbyte port-forward deploy/pipeline-gate-console 8700:8700
+#   kubectl -n airbyte logs deploy/pipeline-gate-console      # prints the link to open
+#
+# It has no Service on purpose: it listens only inside its pod, so only people who may port-forward in this namespace can reach it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pipeline-gate-console
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: pipeline-gate-console}}
+  template:
+    metadata:
+      labels: {app: pipeline-gate-console}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 1000, runAsNonRoot: true}
+      containers:
+        - name: console
+          image: airbyte/destination-postgres:3.0.24-gated
+          command: [/opt/pipeline-gate/pipeline-gate, console, --state-root, /local/pipeline-gate]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: local, mountPath: /local}]
+      volumes:
+        - name: local
+          persistentVolumeClaim: {claimName: airbyte-local-pvc}

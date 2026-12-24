@@ -17,7 +17,7 @@ RUN --mount=type=secret,id=ca \
 WORKDIR /build
 COPY pipeline_gate ./pipeline_gate
 RUN printf 'import sys\nfrom pipeline_gate.cli import main\nsys.exit(main())\n' > pipeline-gate.py \
-    && pyinstaller --onedir --noconfirm --log-level WARN pipeline-gate.py \
+    && pyinstaller --add-data pipeline_gate/console.html:pipeline_gate --onedir --noconfirm --log-level WARN pipeline-gate.py \
     && mkdir state
 
 FROM ${DESTINATION_IMAGE}

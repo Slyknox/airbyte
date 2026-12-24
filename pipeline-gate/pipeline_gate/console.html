@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipeline Gate</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2317231f'/%3E%3Crect x='7' y='2' width='2' height='12' fill='%23fff'/%3E%3C/svg%3E">
+<style nonce="NONCE">
+:root {
+  color-scheme: light dark;
+  --page: #e9eeea; --panel: #fbfcfb; --ink: #17231f; --soft: #51605a; --line: #cad4cd; --gate: #17231f;
+  --stop: #a93410; --stop-fill: #d9532b; --hold: #7a5200; --hold-fill: #d79a1e; --go: #1b6049; --go-fill: #3f9477;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #111a17; --panel: #1a2622; --ink: #e8eeea; --soft: #a3b3ab; --line: #33443d; --gate: #e8eeea;
+    --stop: #ff9a78; --stop-fill: #d9532b; --hold: #efbe5c; --hold-fill: #c48a1a; --go: #7fd0b2; --go-fill: #3f9477;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+h1, h2, h3, p, ul, dl, dd { margin: 0; }
+h1 { font-size: 30px; line-height: 1.2; letter-spacing: -.02em; overflow-wrap: anywhere; }
+h2 { font-size: 19px; line-height: 1.3; }
+h3 { font-size: 17px; line-height: 1.35; overflow-wrap: anywhere; }
+code, .data { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+h1:focus { outline: none; }
+:focus-visible { outline: 3px solid var(--go-fill); outline-offset: 2px; }
+.app { display: grid; grid-template-columns: 320px minmax(0, 1fr); min-height: 100vh; }
+nav { border-right: 1px solid var(--line); padding: 24px 16px; }
+.brand { font-weight: 700; padding: 0 12px 20px; }
+nav ul { list-style: none; padding: 0; display: grid; gap: 4px; }
+.pick { width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 10px 12px; min-height: 44px; }
+.pick:hover { background: color-mix(in srgb, var(--panel) 60%, transparent); }
+.pick[aria-current] { background: var(--panel); }
+.pick b { display: block; font-weight: 600; overflow-wrap: anywhere; }
+main { padding: 32px 40px 64px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 32px; align-content: start; max-width: 1040px; }
+section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+code { overflow-wrap: anywhere; }
+.soft { color: var(--soft); }
+.small { font-size: 14px; }
+.stop { color: var(--stop); } .hold { color: var(--hold); } .go { color: var(--go); }
+.state { font-weight: 600; }
+.panel { background: var(--panel); border-radius: 12px; padding: 24px; display: grid; gap: 20px; }
+.finding { display: grid; gap: 8px; }
+.finding + .finding { border-top: 1px solid var(--line); padding-top: 20px; }
+/* The gate: what the source sent, and on the far side of the bar where each record went. */
+.strip { display: grid; grid-template-columns: minmax(90px, 1fr) 6px minmax(0, 3fr); gap: 0 12px; align-items: center; }
+.strip .bar { background: var(--gate); align-self: stretch; border-radius: 3px; }
+.sent, .went { display: grid; gap: 6px; }
+.track { display: flex; gap: 3px; height: 14px; }
+.track i { display: block; border-radius: 3px; min-width: 4px; }
+.track .in { background: var(--soft); flex: 1; }
+.track .delivered { background: var(--go-fill); } .track .quarantined { background: var(--hold-fill); } .track .withheld { background: var(--stop-fill); }
+.counts { display: flex; flex-wrap: wrap; gap: 2px 20px; font-variant-numeric: tabular-nums; }
+.action { background: var(--ink); color: var(--panel); border: 1px solid var(--ink); border-radius: 8px; padding: 9px 16px; min-height: 44px; font-weight: 600; }
+.quiet { background: none; border: 1px solid var(--soft); border-radius: 8px; padding: 9px 16px; min-height: 44px; }
+button:disabled { opacity: .55; cursor: default; }
+.buttons { display: flex; flex-wrap: wrap; gap: 10px; }
+form { display: grid; gap: 10px; max-width: 560px; }
+label { font-weight: 600; }
+input { width: 100%; padding: 10px 12px; min-height: 44px; border: 1px solid var(--soft); border-radius: 8px; background: var(--page); }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th { text-align: left; font-size: 14px; font-weight: 600; color: var(--soft); padding: 0 20px 8px 0; white-space: nowrap; }
+td { border-top: 1px solid var(--line); padding: 10px 20px 10px 0; vertical-align: top; }
+.num { text-align: right; }
+td.when, td.result { white-space: nowrap; }
+pre { margin: 0; padding: 12px; background: var(--page); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.records { display: grid; gap: 8px; padding-top: 8px; }
+@media (max-width: 820px) {
+  .app { grid-template-columns: minmax(0, 1fr); }
+  nav { border-right: 0; border-bottom: 1px solid var(--line); padding: 16px 8px; }
+  main { padding: 24px 20px 48px; }
+  .panel { padding: 18px; }
+  h1 { font-size: 25px; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <nav aria-label="Connections"><p class="brand">Pipeline Gate</p><ul id="list"></ul></nav>
+  <main id="main" aria-live="polite"></main>
+</div>
+<script nonce="NONCE">
+"use strict";
+const $ = (id) => document.getElementById(id);
+// Text from the pipeline is only ever set as text, never as HTML.
+function h(tag, props, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(props || {})) {
+    if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+    else if (value !== undefined && value !== false && value !== null) node.setAttribute(name, value === true ? "" : value);
+  }
+  node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  return node;
+}
+const number = (n) => n.toLocaleString();
+const many = (n, word) => `${number(n)} ${word}${n === 1 ? "" : "s"}`;
+const when = (t) => new Date(t).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+const STATES = {
+  blocked: ["Blocked", "stop"], destination_failed: ["Destination failed", "stop"], unreadable: ["Cannot be read", "stop"],
+  accepted: ["Accepted, waiting for the next sync", "hold"], quarantined: ["Passed, some records quarantined", "hold"],
+  warning: ["Passed with a warning", "hold"], passed: ["Passed the checks", "go"], empty: ["No syncs yet", "soft"],
+};
+const ORDER = Object.keys(STATES);
+
+// What each check means and what to do about it, for somebody who did not set up the gate.
+const CHECKS = {
+  field_vanished: (f) => [`${f.field || "A field"} has gone empty`, "If this is a mistake, fix it at the source and sync again."],
+  volume_drop: () => ["Far fewer records than usual", "If this is a mistake, check what the source can still see, for example a filter or lost access. Then sync again."],
+  source_count: () => ["Records were lost on the way", "Sync again. Airbyte also retries this by itself. If it keeps happening, look at the source connector's log."],
+  damaged_message: () => ["The source sent a damaged message", "Sync again. If it keeps happening, look at the source connector's log."],
+  invalid_rate: () => ["Too many records do not fit the schema", "Look at the quarantined records below. Correct them at the source, or refresh the schema in Airbyte if the source has changed. Then sync again."],
+  unknown_field: (f) => [`${f.field || "A field"} is missing from the schema`, f.severity === "block" ? "Refresh the schema in Airbyte, then sync again." : "Refresh the schema in Airbyte to start loading it."],
+  quarantine_unavailable: () => ["There is nowhere safe to keep invalid records", "Give the connector a disk that outlives a sync. Then sync again."],
+  shared_checkpoint: () => ["Held back because of another stream", "This stream had no problem of its own. It passes once the other stream does."],
+  record: () => ["Some records do not fit the schema", "The other records were delivered. Correct these at the source."],
+};
+
+let key = "", list = [], detail = null, selected = null, shown = "", form = null, open = {};
+
+async function api(path, body) {
+  let response;
+  try {
+    response = await fetch("/api/connections" + path, {
+      method: body ? "POST" : "GET", body: body && JSON.stringify(body), headers: { "X-Console-Key": key },
+    });
+  } catch {
+    throw new Error("The console does not answer. Check that it is still running, then reload this page.");
+  }
+  const answer = await response.json();
+  if (!response.ok) throw new Error(answer.error);
+  return answer;
+}
+const at = (id) => "/" + encodeURIComponent(id);
+
+function drawList() {
+  $("list").replaceChildren(...list.map((c) => h("li", {},
+    h("button", { class: "pick", type: "button", "aria-current": c.id === selected && "true", onclick: () => choose(c.id) },
+      h("b", {}, c.title), h("span", { class: "small " + STATES[c.state][1] }, STATES[c.state][0])))));
+}
+
+function strip(s) {
+  const parts = [["delivered", "delivered", "go"], ["quarantined", "quarantined", "hold"], ["withheld", "held back", "stop"]].filter(([k]) => s[k]);
+  const track = h("div", { class: "track", "aria-hidden": "true" }, parts.map(([k]) => {
+    const piece = h("i", { class: k });
+    piece.style.flexGrow = s[k];
+    return piece;
+  }));
+  return h("div", { class: "strip" },
+    h("div", { class: "sent" }, h("div", { class: "track", "aria-hidden": "true" }, s.received ? h("i", { class: "in" }) : null),
+      h("p", { class: "counts" }, `${number(s.received)} arrived`)),
+    h("div", { class: "bar", "aria-hidden": "true" }),
+    h("div", { class: "went" }, track,
+      h("p", { class: "counts" }, parts.length ? parts.map(([k, word, tone]) => h("span", { class: tone }, `${number(s[k])} ${word}`)) : "Nothing to deliver")));
+}
+
+function acceptance(stream, f) {
+  if (f.accepted) return h("p", { class: "state hold" }, "Accepted. The next sync will let it through and learn from it.");
+  if (!f.acceptable || f.severity !== "block") return null;
+  const id = JSON.stringify([detail.id, stream, f.field]);
+  const what = f.field ? `an empty ${f.field}` : "this number of records";
+  if (!form || form.id !== id) {
+    return h("div", { class: "buttons" }, h("button", { class: "action", type: "button", onclick: () => { form = { id, reason: "", error: "" }; draw(); $("reason").focus(); } },
+      "This change is intended"));
+  }
+  const submit = async (event) => {
+    event.preventDefault();
+    if (form.busy) return;
+    form.busy = true; form.error = ""; draw();
+    try {
+      detail = await api(at(detail.id) + "/accept", { stream, field: f.field || null, reason: form.reason });
+      form = null;
+      await refresh();
+      draw();
+      return $("title").focus();
+    } catch (e) {
+      form.busy = false; form.error = e.message;
+    }
+    draw();
+  };
+  return h("form", { onsubmit: submit },
+    h("label", { for: "reason" }, "Why is it right?"),
+    (() => { const i = h("input", { id: "reason", maxlength: 500, autocomplete: "off", required: true, "aria-describedby": "effect", oninput: (e) => { form.reason = e.target.value; } }); i.value = form.reason; return i; })(),
+    h("p", { id: "effect", class: "small soft" }, f.field
+      ? `The gate will treat ${what} as normal and learn ${f.field} again. Your reason is kept in the log.`
+      : `The gate will forget what is normal for ${stream}, fields included, and learn it again. Until it has seen a few syncs, it cannot spot unusual changes in this stream. Your reason is kept in the log.`),
+    form.error ? h("p", { class: "stop", role: "alert" }, form.error) : null,
+    h("div", { class: "buttons" }, h("button", { class: "action", disabled: form.busy }, "Accept the change"),
+      h("button", { class: "quiet", type: "button", onclick: () => { form = null; draw(); } }, "Cancel")));
+}
+
+function finding(stream, f) {
+  const [title, advice] = (CHECKS[f.check] || (() => [f.check, ""]))(f);
+  return h("div", { class: "finding" }, h("h3", {}, title), h("p", {}, f.field ? f.detail : f.detail[0].toUpperCase() + f.detail.slice(1), "."),
+    f.accepted ? null : h("p", { class: "soft" }, advice), acceptance(stream, f));
+}
+
+function streamPanel(s) {
+  const seen = new Set();
+  const findings = s.findings.filter((f) => {
+    // The same error is found once for each checkpoint. Records are counted in the quarantine list.
+    const id = f.severity === "quarantine" ? "record" : JSON.stringify([f.check, f.field, f.detail]);
+    return !seen.has(id) && seen.add(id);
+  }).map((f) => (f.severity === "quarantine" ? { ...f, detail: `${many(s.quarantined || s.findings.length, s.quarantined ? "record" : "error")} set aside` } : f));
+  return h("div", { class: "panel" }, h("h2", {}, s.name), strip(s), findings.sort((a, b) => (b.severity === "block") - (a.severity === "block")).map((f) => finding(s.name, f)));
+}
+
+function sentence(c) {
+  const good = c.last_good ? `The last sync that passed finished ${when(c.last_good)}.` : "No sync has passed yet.";
+  const lasting = c.streak > 1 ? `The last ${c.streak} syncs were blocked, since ${when(c.since)}. ` : `The sync of ${when(c.last_sync)} was blocked. `;
+  return {
+    blocked: lasting + good, accepted: "Start the sync again in Airbyte, or wait for the next one. " + good,
+    destination_failed: `The destination stopped during the sync of ${when(c.last_sync)}. Look at its log in Airbyte. ` + good,
+    empty: "This page fills in after the first sync.", unreadable: c.error,
+  }[c.state] || `The last sync finished ${when(c.last_sync)}.`;
+}
+
+function quarantine(c) {
+  if (!c.quarantine.length) return null;
+  const rows = c.quarantine.flatMap((q) => {
+    const id = JSON.stringify([c.id, q.stream, q.error]), records = open[id];
+    const toggle = async () => {
+      if (records) { delete open[id]; return draw(); }
+      try { open[id] = await api(`${at(c.id)}/records?stream=${encodeURIComponent(q.stream)}&error=${encodeURIComponent(q.error)}`); }
+      catch (e) { open[id] = e.message; }
+      draw();
+    };
+    return [h("tr", {}, h("td", {}, q.stream), h("td", {}, q.error), h("td", { class: "num" }, number(q.count)),
+      h("td", {}, h("button", { class: "quiet", type: "button", "aria-expanded": String(Boolean(records)), onclick: toggle }, records ? "Hide records" : "Show records"))),
+    records ? h("tr", {}, h("td", { colspan: 4 }, typeof records === "string" ? h("p", { class: "stop" }, records)
+      : h("div", { class: "records" }, q.count > records.length ? h("p", { class: "small soft" }, `The newest ${records.length} of ${number(q.count)}.`) : null,
+        records.map((r) => h("pre", { class: "data" }, JSON.stringify(r.data, null, 1)))))) : null];
+  });
+  return h("section", {}, h("h2", {}, "In quarantine"), h("p", { class: "soft" }, "Records from all syncs that did not fit the schema. They were not delivered. Showing them reveals customer data."),
+    h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Stream"), h("th", {}, "Problem"), h("th", { class: "num" }, "Records"), h("th", {}))), h("tbody", {}, rows))));
+}
+
+function recent(c) {
+  if (!c.runs.length) return null;
+  return h("section", {}, h("h2", {}, "Recent syncs"), h("div", { class: "scroll" }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", {}, "Started"), h("th", {}, "Result"), ["Arrived", "Delivered", "Quarantined", "Held back"].map((t) => h("th", { class: "num" }, t)))),
+    h("tbody", {}, c.runs.map((r) => h("tr", {}, h("td", { class: "when" }, when(r.at)),
+      h("td", { class: "result " + STATES[r.result][1] }, STATES[r.result][0], r.source_error ? h("span", { class: "soft" }, " (the source reported an error)") : null),
+      ["received", "delivered", "quarantined", "withheld"].map((k) => h("td", { class: "num" }, number(r[k])))))))));
+}
+
+function decisions(c) {
+  if (!c.decisions.length) return null;
+  return h("section", {}, h("h2", {}, "Accepted changes"), h("div", { class: "scroll" }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "Why"))),
+    h("tbody", {}, c.decisions.map((d) => h("tr", {}, h("td", { class: "when" }, when(d.at)), h("td", {}, d.field ? `${d.stream}: ${d.field}` : d.stream), h("td", {}, d.reason)))))));
+}
+
+function draw() {
+  const focused = document.activeElement?.id === "reason" ? document.activeElement.selectionStart : null;
+  drawList();
+  if (!detail) return;
+  const c = detail, bad = (c.streams || []).filter((s) => s.findings.length), fine = (c.streams || []).filter((s) => !s.findings.length);
+  $("main").replaceChildren(...[
+    h("header", { class: "finding" }, h("p", { class: "state " + STATES[c.state][1] }, STATES[c.state][0]), h("h1", { id: "title", tabindex: -1 }, c.title), h("p", {}, sentence(c))),
+    c.streams ? h("section", {}, h("h2", {}, "Last sync"), bad.concat(fine).map(streamPanel)) : null,
+    quarantine(c), recent(c), decisions(c),
+    h("footer", { class: "small soft" },
+      h("p", { class: c.log_problem ? "stop state" : "" }, c.log_problem ? `The log has been changed by hand: ${c.log_problem}.` : "The log is intact: no entry has been edited."),
+      h("p", {}, "This page shows what the gate decided. Whether the destination then finished is shown in Airbyte."),
+      h("p", {}, "Kept in ", h("code", {}, c.directory))),
+  ].filter(Boolean));
+  if (focused !== null && $("reason")) { $("reason").focus(); $("reason").setSelectionRange(focused, focused); }
+}
+
+function message(title, text) {
+  $("main").replaceChildren(h("header", { class: "finding" }, h("h1", {}, title), h("p", {}, text)));
+  shown = "";
+}
+
+async function choose(id) {
+  selected = id; form = null; detail = null; shown = "";
+  remember(id);
+  await refresh();
+}
+function remember(id) { window.history.replaceState(null, "", "#connection=" + encodeURIComponent(id)); }
+
+async function refresh() {
+  const wanted = selected;
+  try {
+    list = (await api("")).sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || a.title.localeCompare(b.title));
+    if (!list.length) { drawList(); return message("No connections yet", "This page fills in after the first sync through the gate."); }
+    if (!list.some((c) => c.id === selected)) selected = list[0].id;
+    const current = list.find((c) => c.id === selected);
+    const fresh = current.state === "unreadable" ? null : await api(at(selected));
+    if (wanted !== null && wanted !== selected && list.some((c) => c.id === wanted)) return;
+    if (!fresh) { drawList(); return message(current.title, current.error); }
+    if (fresh.id !== selected) return;
+    const now = JSON.stringify([list, fresh]);
+    if (now === shown || form?.busy) return;
+    shown = now; detail = fresh; draw();
+  } catch (e) {
+    message("Cannot show the connections", e.message);
+  }
+}
+
+const hash = new URLSearchParams(location.hash.slice(1));
+if (hash.get("key")) sessionStorage.setItem("key", hash.get("key"));
+key = sessionStorage.getItem("key") || "";
+selected = hash.get("connection");
+window.history.replaceState(null, "", selected ? "#connection=" + encodeURIComponent(selected) : location.pathname);
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+</script>
+</body>
+</html>

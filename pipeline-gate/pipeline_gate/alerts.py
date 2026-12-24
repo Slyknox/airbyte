@@ -31,6 +31,8 @@ TITLES = {
     "recovered": "Sync is passing again",
 }
 SEVERITIES = {"block": "blocked", "quarantine": "quarantined", "warn": "warning"}
+# Blocks that a person can declare right. The others mean that data was lost or damaged.
+ACCEPTABLE = ("field_vanished", "volume_drop")
 SETTINGS = {"slack", "email", "on", "repeat_hours", "names"}
 EMAIL_SETTINGS = {"host", "port", "security", "username", "password", "from", "to"}
 PORTS = {"starttls": 587, "tls": 465, "none": 25}
@@ -115,9 +117,15 @@ def describe(
         if totals["withheld"]:
             lines.append("The source will send the records that were held back again.")
         for key, s in receipt["streams"].items():
-            if directory and any(f["severity"] == "block" and f["check"] in ("field_vanished", "volume_drop") for f in s["findings"]):
-                command = ["pipeline-gate", "accept", "--state-dir", str(directory), "--stream", key, "--reason", "why it is right"]
-                lines.append(f"If the change to {key} is intended: {shlex.join(command)}")
+            for f in s["findings"]:
+                if not directory or f["severity"] != "block" or f["check"] not in ACCEPTABLE:
+                    continue
+                name = f.get("field")
+                command = ["pipeline-gate", "accept", "--state-dir", str(directory), "--stream", key]
+                command += [*(["--field", name] if name else []), "--reason", "why it is right"]
+                line = f"If the change to {f'{key}.{name}' if name else key} is intended: {shlex.join(command)}"
+                if line not in lines:
+                    lines.append(line)
     elif totals["quarantined"] and directory:
         lines.append(f"Quarantined records are in {directory / 'quarantine.jsonl'}")
     return f"{TITLES[event]}: {name}", "\n".join(lines)

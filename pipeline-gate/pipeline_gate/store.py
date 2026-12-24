@@ -58,6 +58,20 @@ class Store:
     def save_baseline(self, baseline: dict[str, list[dict[str, Any]]]) -> None:
         self._replace(self.baseline_path, canonical(baseline))
 
+    def accept(self, stream: str, name: Optional[str], reason: str, at: str) -> None:
+        """Records a human decision that a flagged change is legitimate, and relearns the stream or one of its fields."""
+        baseline = self.load_baseline()
+        if stream not in baseline:
+            raise StoreError(f"nothing has been learned about {stream}")
+        if name:
+            for run in baseline[stream]:
+                for measure in ("fill", "lowest_fill"):
+                    run.get(measure, {}).pop(name, None)
+        else:
+            del baseline[stream]
+        self.append_receipt({"kind": "accept", "at": at, "stream": stream, "field": name, "reason": reason})
+        self.save_baseline(baseline)
+
     # Alerts already sent, so that one problem is not reported after every sync
 
     def load_alerts(self) -> dict[str, Any]:

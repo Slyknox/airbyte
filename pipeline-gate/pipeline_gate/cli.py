@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from pipeline_gate import alerts, connector
+from pipeline_gate import alerts, connector, console
 from pipeline_gate.contract import ContractError, compile_contract
 from pipeline_gate.gate import now
 from pipeline_gate.runner import BLOCKED, OK, USAGE, deliver, exit_code, load_json, run_env, run_gate, summary
@@ -66,6 +66,16 @@ def cmd_test_alerts(args: argparse.Namespace) -> int:
     return BLOCKED if failed else OK
 
 
+def cmd_console(args: argparse.Namespace) -> int:
+    server = console.serve(Path(args.state_root), args.port)
+    log(f"open {server.link}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        server.server_close()
+    return OK
+
+
 def cmd_replay(args: argparse.Namespace) -> int:
     """Re-checks quarantined records against the current contract and prints the ones that now pass."""
     contracts, _ = compile_contract(load_json(args.catalog), load_json(args.contract))
@@ -116,20 +126,9 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 
 
 def cmd_accept(args: argparse.Namespace) -> int:
-    """Records a human decision that a flagged change is legitimate, and relearns from there."""
     store = Store(Path(args.state_dir))
     with store.lock():
-        baseline = store.load_baseline()
-        if args.stream not in baseline:
-            raise StoreError(f"nothing has been learned about {args.stream}")
-        if args.field:
-            for run in baseline[args.stream]:
-                for measure in ("fill", "lowest_fill"):
-                    run.get(measure, {}).pop(args.field, None)
-        else:
-            del baseline[args.stream]
-        store.append_receipt({"kind": "accept", "at": now(), "stream": args.stream, "field": args.field, "reason": args.reason})
-        store.save_baseline(baseline)
+        store.accept(args.stream, args.field, args.reason, now())
     log(f"baseline reset for {args.stream}" + (f".{args.field}" if args.field else ""))
     return OK
 
@@ -185,6 +184,10 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--reason", required=True)
     add("verify", cmd_verify, "check the receipt chain for alteration")
     add("report", cmd_report, "summarise all runs as JSON")
+    c = sub.add_parser("console", help="show every connection in a web page on this machine")
+    c.set_defaults(fn=cmd_console)
+    c.add_argument("--state-root", required=True, help="directory that holds the state directories of all connections")
+    c.add_argument("--port", type=int, default=8700)
     t = sub.add_parser("test-alerts", help="send a test message to every channel in an alerts file")
     t.set_defaults(fn=cmd_test_alerts)
     t.add_argument("--alerts", required=True)

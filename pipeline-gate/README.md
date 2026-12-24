@@ -128,6 +128,40 @@ and every connector that uses the volume can read it, so give it a mail account 
 - Messages name streams, fields and counts, never the values in your records.
 - There is no alert when the source or destination itself fails. Airbyte's own notifications cover that.
 
+## See and resolve blocks in the console
+
+The console is a web page that shows every connection, why a sync was blocked, and what is in quarantine. If a flagged change is
+intended, you can accept it there with a reason, and the next sync passes.
+
+```bash
+pipeline-gate console --state-root ./gate
+```
+
+It prints a link to open. `--state-root` is the directory that holds the state directories of your connections.
+
+Inside Airbyte, every gated image already contains it. Set your image in `deploy/console.yaml`, then:
+
+```bash
+kubectl -n airbyte apply -f deploy/console.yaml
+```
+
+```bash
+kubectl -n airbyte logs deploy/pipeline-gate-console
+```
+
+```bash
+kubectl -n airbyte port-forward deploy/pipeline-gate-console 8700:8700
+```
+
+The second command prints the link, which works while the third one is running.
+
+- There are no user accounts yet. The console therefore listens only on its own machine, or inside its pod, and needs the key in the link.
+  The key is new at every start. Anyone who has the link and can reach the machine can accept changes and read quarantined records.
+- Only an emptied field and an unusually low number of records can be accepted. The other blocks mean that data was lost or damaged.
+- Accepting a field makes the gate relearn that field. Accepting a low number of records makes it relearn the whole stream.
+- The log keeps the reason for each decision, but not who made it.
+- Give connections readable names with `names` in `alerts.json`.
+
 ## What it checks
 
 | Check | Result | Needs history |
@@ -171,6 +205,7 @@ Settings: `max_invalid_rate`, `min_records`, `max_fill_drop`, `on_unknown_field`
 | `replay --commit` | Print quarantined records that pass the current contract, and remove them from quarantine |
 | `reconcile --counts counts.json` | Compare delivered records with rows that landed, to catch loss inside the destination |
 | `accept --stream S --field F --reason R` | Record that a flagged change is legitimate, and relearn |
+| `console --state-root D` | Show all connections in a web page |
 | `verify` | Check that no receipt has been edited or removed from the middle of the log |
 
 Receipts never contain record values. `quarantine.jsonl` contains whole records, so protect it like the source data.
@@ -232,6 +267,11 @@ An upgrade from Airbyte 2.5.0 to 2.6.1 was tested by hand, with a registry stand
 
 After that upgrade no sync started, with or without the gate: Airbyte had moved its worker to a new group named `AUTO` and left the
 workspace in the old one. Setting the workspace's `dataplaneGroupId` to the `AUTO` group fixed it.
+
+`evidence/run_console.py` checks the console in each of the eleven images: a sync with an emptied `email` is blocked, the console shows
+it, the change is accepted, and the next sync passes. The same was done by hand in a browser inside Airbyte 2.6.1 with Postgres, through
+the port-forward above. After the change was accepted, Airbyte's next sync landed all 2,000 records. Nobody outside the project has used
+the console yet.
 
 `evidence/bench.py` measures about 76,000 records per second (34 MB/s) on one core with 20-field records.
 

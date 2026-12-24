@@ -49,3 +49,4 @@ jobs:
       - run: docker build --build-arg DESTINATION_IMAGE="$PLAIN" -t "$GATED" pipeline-gate
       - run: python3 pipeline-gate/evidence/run_image.py --source airbyte/source-faker:7.2.2 --plain "$PLAIN" --gated "$GATED"
       - run: python3 pipeline-gate/evidence/run_alerts.py --gated "$GATED"
+      - run: python3 pipeline-gate/evidence/run_console.py --gated "$GATED"

@@ -99,8 +99,8 @@ class StreamRun:
     findings: list[dict[str, Any]] = field(default_factory=list)
     digest: Any = field(default_factory=hashlib.sha256)
 
-    def note(self, severity: str, check: str, detail: str) -> None:
-        entry = {"severity": severity, "check": check, "detail": detail}
+    def note(self, severity: str, check: str, detail: str, name: Optional[str] = None) -> None:
+        entry = {"severity": severity, "check": check, "detail": detail, **({"field": name} if name else {})}
         if entry not in self.findings and len(self.findings) < MAX_FINDINGS:
             self.findings.append(entry)
 
@@ -278,9 +278,9 @@ class Gate:
             run.note("quarantine", "record", f"{error} ({count} records)")
         for (name, kind), count in batch.unknown.items():
             if policy["on_unknown_field"] == "block":
-                self._block(run, "unknown_field", f"{name} ({kind}) is not in the catalog")
+                self._block(run, "unknown_field", f"{name} ({kind}) is not in the catalog", name)
             elif policy["on_unknown_field"] == "warn":
-                run.note("warn", "unknown_field", f"{name} ({kind}) is not in the catalog, so destinations will drop it")
+                run.note("warn", "unknown_field", f"{name} ({kind}) is not in the catalog, so destinations will drop it", name)
         if invalid and not self.durable:
             self._block(run, "quarantine_unavailable", f"{invalid} invalid records, and there is no durable place to quarantine them")
             return
@@ -305,7 +305,7 @@ class Gate:
                 candidates = sorted({k for (k, _), n in unknown.items() if n / total >= usual - rate})
                 if candidates:
                     detail += f"; possibly renamed to {' or '.join(candidates)}"
-                self._block(run, "field_vanished", detail)
+                self._block(run, "field_vanished", detail, name)
 
     def _judge_run(self, run: StreamRun) -> None:
         """Checks that need the whole stream: volume, and fill rates when every checkpoint was too small to judge."""
@@ -325,8 +325,8 @@ class Gate:
         else:
             run.note("warn", "volume_drop", detail)
 
-    def _block(self, run: StreamRun, check: str, detail: str) -> None:
-        run.note("block", check, detail)
+    def _block(self, run: StreamRun, check: str, detail: str, name: Optional[str] = None) -> None:
+        run.note("block", check, detail, name)
         if not run.blocked:
             run.blocked = True
             run.withheld += run.batch.received
