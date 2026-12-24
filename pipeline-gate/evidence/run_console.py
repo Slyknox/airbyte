@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -50,7 +51,7 @@ def main() -> int:
         root.mkdir()
         root.chmod(0o777)
         (root / "catalog.json").write_text(json.dumps(CATALOG))
-        base = ["docker", "run", "--rm", "-i", "--user", "1000", "--entrypoint", GATE, "-v", f"{root}:/state"]
+        base = ["docker", "run", "--rm", "-i", "--user", str(os.getuid() or 1000), "--entrypoint", GATE, "-v", f"{root}:/state"]
 
         def gate(email: object) -> int:
             command = [*base, image, "filter", "--catalog", "/state/catalog.json", "--state-dir", "/state/orders"]
