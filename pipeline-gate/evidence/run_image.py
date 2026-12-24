@@ -1,9 +1,10 @@
-"""Runs a gated destination image and the image it was built from against a real Postgres, injecting the same faults into both.
+"""Runs a gated destination image and the image it was built from against a real server, injecting the same faults into both.
 
     python evidence/run_image.py --source airbyte/source-faker:7.2.2 \
         --plain airbyte/destination-postgres:3.0.24 --gated destination-postgres-gated:3.0.24
 
-Needs only Docker. Exits non-zero if any expectation fails.
+destinations.py lists the destinations it knows. Needs only Docker. Exits non-zero if the gate does not do what it should. What the
+plain image does is recorded, not judged, except that it must work when there is no fault.
 """
 
 from __future__ import annotations
@@ -19,11 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
+from destinations import TARGETS, Target
 from run_e2e import CASES, USERS
-
-
-# This destination counts records itself. It reports the loss, though only after it has replaced the table.
-PLAIN_EXIT = {"300 records lost in transit": 1}
 
 
 def docker(*args: str, **kwargs: Any) -> subprocess.CompletedProcess:
@@ -39,6 +37,9 @@ def main() -> int:
     for name in ("source", "plain", "gated"):
         p.add_argument(f"--{name}", required=True)
     args = p.parse_args()
+    kind = args.plain.rsplit(":", 1)[0].rsplit("destination-", 1)[-1]
+    if kind not in TARGETS:
+        p.error(f"no setup for {kind}; destinations.py has {', '.join(TARGETS)}")
     name = f"gate-evidence-{uuid.uuid4().hex[:8]}"
     with tempfile.TemporaryDirectory() as tmp_name:
         tmp = Path(tmp_name)
@@ -46,15 +47,18 @@ def main() -> int:
         try:
             docker("network", "create", name, check=True)
             docker("volume", "create", name, check=True)
-            docker("run", "-d", "--name", name, "--network", name, "-e", "POSTGRES_PASSWORD=p", "postgres:16-alpine", check=True)
-            return compare(args, name, tmp)
+            # The gated image puts its directory on the empty volume. File destinations also write next to it, as uid 1000.
+            docker("run", "--rm", "-u", "0", "-v", f"{name}:/local", "--entrypoint", "chmod", args.gated, "777", "/local", check=True)
+            target = TARGETS[kind]
+            docker("run", "-d", "--name", name, "--network", name, "-v", f"{name}:/local", *target.server, check=True)
+            return compare(args, target, name, tmp)
         finally:
             docker("rm", "-fv", name)
             docker("volume", "rm", name)
             docker("network", "rm", name)
 
 
-def compare(args: argparse.Namespace, name: str, tmp: Path) -> int:
+def compare(args: argparse.Namespace, target: Target, name: str, tmp: Path) -> int:
     source_config = {"count": USERS, "seed": 7, "records_per_slice": 500, "parallelism": 1}
     (tmp / "source.json").write_text(json.dumps(source_config))
     source = ["run", "--rm", "-v", f"{tmp}:/work:ro", args.source]
@@ -62,53 +66,60 @@ def compare(args: argparse.Namespace, name: str, tmp: Path) -> int:
     streams = [s for m in found if m["type"] == "CATALOG" for s in m["catalog"]["streams"] if s["name"] in ("users", "products")]
 
     def write_catalog(generation: int) -> None:
-        shared = {"sync_mode": "full_refresh", "destination_sync_mode": "overwrite", "primary_key": [["id"]]}
-        shared |= {"generation_id": generation, "minimum_generation_id": generation, "sync_id": generation}
-        (tmp / "catalog.json").write_text(json.dumps({"streams": [{"stream": s, **shared} for s in streams]}))
+        # Airbyte calls an overwrite "append" for destinations that support refreshes, and tells them by the minimum generation.
+        shared: dict[str, Any] = {"sync_mode": "full_refresh", "destination_sync_mode": "overwrite", "primary_key": [["id"]]}
+        if target.refreshes:
+            shared |= {"destination_sync_mode": "append"}
+            shared |= {"generation_id": generation, "minimum_generation_id": generation, "sync_id": generation}
+        for side in ("plain", "gated"):
+            named = [{**s, "namespace": side} if target.namespace else s for s in streams]
+            (tmp / f"{side}-catalog.json").write_text(json.dumps({"streams": [{"stream": s, **shared} for s in named]}))
 
     write_catalog(1)
-    read = docker(*source, "read", "--config", "/work/source.json", "--catalog", "/work/catalog.json", check=True).stdout.splitlines()
-    for label in ("plain", "gated"):
-        config = {"host": name, "port": 5432, "database": "postgres", "schema": label, "username": "postgres", "password": "p"}
-        (tmp / f"{label}.json").write_text(json.dumps({**config, "ssl": False, "ssl_mode": {"mode": "disable"}}))
-    while (
-        docker(
-            "exec", name, "psql", "-h", name, "-U", "postgres", "-c", "select 1", env={"PGPASSWORD": "p", "PATH": "/usr/bin:/bin"}
-        ).returncode
-        == 1
-    ):
-        time.sleep(0.5)
+    read = docker(*source, "read", "--config", "/work/source.json", "--catalog", "/work/plain-catalog.json", check=True).stdout.splitlines()
+    deadline = time.time() + 120
+    while docker("exec", name, *target.ready).returncode:
+        assert time.time() < deadline, "the server did not start"
+        time.sleep(1)
+    for side in ("plain", "gated"):
+        (tmp / f"{side}.json").write_text(json.dumps(target.config(name, side)))
+        docker("exec", name, *target.setup(side), check=True)
 
-    def sync(label: str, fault: Callable) -> tuple[int, tuple[int, int], int, str]:
-        payload = b"".join(json.dumps(m).encode() + b"\n" for m in fault([json.loads(line) for line in read]))
-        command = [
-            "run",
-            "-i",
-            "--rm",
-            "--network",
-            name,
-            "-v",
-            f"{tmp}:/work:ro",
-            "-v",
-            f"{name}:/local",
-            "-e",
-            "AIRBYTE_CONNECTION_ID=evidence",
-        ]
-        image = args.gated if label == "gated" else args.plain
-        done = docker(*command, image, "write", "--config", f"/work/{label}.json", "--catalog", "/work/catalog.json", input=payload)
-        query = f"select count(*) || ' ' || count(email) from {label}.users"
-        counted = docker("exec", name, "psql", "-U", "postgres", "-Atc", query).stdout.split()
+    def renamed(message: dict, side: str) -> dict:
+        if target.namespace:
+            if message["type"] == "RECORD":
+                message["record"]["namespace"] = side
+            elif message["type"] == "STATE":
+                message["state"]["stream"]["stream_descriptor"]["namespace"] = side
+            elif message["type"] == "TRACE" and "stream_status" in message["trace"]:
+                message["trace"]["stream_status"]["stream_descriptor"]["namespace"] = side
+        return message
+
+    def sync(side: str, fault: Callable) -> tuple[int, tuple[int, int], int, str]:
+        # Airbyte passes on records and checkpoints, and stream statuses only to destinations that support refreshes.
+        kinds = {"RECORD", "STATE", "TRACE"} if target.refreshes else {"RECORD", "STATE"}
+        sent = [renamed(m, side) for m in fault([json.loads(line) for line in read]) if m["type"] in kinds]
+        for m in sent:
+            if m["type"] == "RECORD":  # A replayed sync must look new: some destinations skip records that are no newer than the last.
+                m["record"]["emitted_at"] = int(time.time() * 1000)
+        payload = b"".join(json.dumps(m).encode() + b"\n" for m in sent)
+        mounts = ["-v", f"{tmp}:/work:ro", "-v", f"{name}:/local"]
+        image = args.gated if side == "gated" else args.plain
+        command = ["run", "-i", "--rm", "--network", name, *mounts, image]
+        done = docker(*command, "write", "--config", f"/work/{side}.json", "--catalog", f"/work/{side}-catalog.json", input=payload)
+        counted = docker("exec", name, *target.count(side))
+        rows = target.parse(counted.stdout.decode()) if counted.returncode == 0 else (-1, -1)
         out = messages(done.stdout)
         errors = [m["trace"]["error"]["message"] for m in out if m["type"] == "TRACE" and m["trace"]["type"] == "ERROR"]
         checkpoints = sum(m["type"] == "STATE" for m in out)
-        rows = (int(counted[0]), int(counted[1])) if counted else (-1, -1)
-        return done.returncode, rows, checkpoints, errors[-1] if errors else done.stderr.decode()[-500:]
+        reason = "" if done.returncode == 0 else errors[-1] if errors else (done.stderr or done.stdout).decode()[-1500:]
+        return done.returncode, rows, checkpoints, reason or counted.stderr.decode()[-500:]
 
     generation = 1
     for _ in range(5):
         write_catalog(generation)
         code, rows, checkpoints, error = sync("gated", lambda m: m)
-        assert (code, rows) == (0, (USERS, USERS)) and checkpoints, f"training sync failed: {(code, rows, checkpoints, error)}"
+        assert (code, rows) == (0, (USERS, USERS)) and checkpoints, f"training sync {generation} failed: {(code, rows, checkpoints, error)}"
         generation += 1
 
     failures = 0
@@ -120,9 +131,9 @@ def compare(args: argparse.Namespace, name: str, tmp: Path) -> int:
         generation += 1
         with ThreadPoolExecutor() as pool:
             plain, gated = pool.map(lambda label: sync(label, fault), ("plain", "gated"))
-        good = plain[:2] == (PLAIN_EXIT.get(case, 0), plain_rows) and gated[:2] == (gate_code, gated_rows)
-        # Airbyte resumes from acknowledged checkpoints, so a stream that was blocked must not have any.
-        good = good and (gate_code == 0 or bool(gated[3]))
+        good = gated[:2] == (gate_code, gated_rows) and (case != "no fault" or plain[:2] == (0, plain_rows))
+        # Airbyte resumes from acknowledged checkpoints, so a blocked sync must return none, and it must say why.
+        good = good and (gated[2] > 0 if gate_code == 0 else gated[2] == 0 and "Pipeline Gate held back" in gated[3])
         failures += not good
         cells = [f"{r[0]}, {r[1][0]}, {r[1][1]}" for r in (plain, gated)]
         print(f"| {case} | {cells[0]} | {cells[1]} | {'yes' if good else 'NO'} |", flush=True)

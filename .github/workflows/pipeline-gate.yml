@@ -26,9 +26,24 @@ jobs:
 
   image:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        destination:
+          - clickhouse:2.1.31
+          - csv:1.0.2
+          - elasticsearch:0.2.0
+          - local-json:0.2.13
+          - mongodb:0.2.0
+          - mssql:2.2.23
+          - mysql:1.1.2
+          - postgres:3.0.24
+          - redis:0.1.4
+          - s3:1.9.11
+          - sqlite:0.2.9
     env:
-      PLAIN: airbyte/destination-postgres:3.0.24
-      GATED: destination-postgres-gated:3.0.24
+      PLAIN: airbyte/destination-${{ matrix.destination }}
+      GATED: gated/destination-${{ matrix.destination }}
     steps:
       - uses: actions/checkout@v4
       - run: docker build --build-arg DESTINATION_IMAGE="$PLAIN" -t "$GATED" pipeline-gate

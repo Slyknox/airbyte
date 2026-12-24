@@ -149,9 +149,15 @@ and without the gate. After five good syncs of 2,000 users, each fault is inject
 
 "Without gate" means the two connectors piped together, not the full Airbyte platform, which has checks of its own.
 
-`evidence/run_image.py` repeats this with the plain and gated `destination-postgres:3.0.24` images and a real Postgres. The gated
-image gives the same results as above. The plain image differs in one case: it notices the 300 lost records and exits with 1, but
-only after it has replaced the table with the 1,700 that arrived.
+`evidence/run_image.py` repeats this with the plain and gated images of eleven destinations, each writing to a real server or to files,
+and sends each one the messages Airbyte would send it. All eleven gated images give the same results as the table above. A blocked sync
+returns no checkpoint. GitHub runs all eleven on every change. The plain images differ in two rows:
+
+| Destination | 300 records lost, plain image | 1% mistyped, plain image |
+| --- | --- | --- |
+| ClickHouse 2.1.31, Postgres 3.0.24 | Reports an error, but only after replacing the table with 1,700 rows | Bad records loaded |
+| MySQL 1.1.2 | Exit 0, 1,700 rows | **Whole sync fails**, old table stays |
+| CSV 1.0.2, Elasticsearch 0.2.0, Local JSON 0.2.13, MongoDB 0.2.0, Redis 0.1.4, S3 1.9.11 (on MinIO), SQL Server 2.2.23, SQLite 0.2.9 | Exit 0, 1,700 rows | Bad records loaded |
 
 `evidence/run_platform.py` repeats it inside Airbyte 2.6.1 on Kubernetes, with the same two Postgres images:
 
@@ -183,8 +189,9 @@ workspace in the old one. Setting the workspace's `dataplaneGroupId` to the `AUT
 
 ## Limits
 
-- Tested only with `source-faker`, `destination-duckdb` and `destination-postgres`, on 2,000-record overwrite syncs. Inside Airbyte,
-  only version 2.6.1 and only Postgres. Incremental syncs have not been tested inside Airbyte.
+- Tested with one source, `source-faker`, and twelve destinations, on 2,000-record overwrite syncs. Inside Airbyte, only version 2.6.1 and
+  only Postgres. Incremental syncs have not been tested inside Airbyte.
+- Snowflake, BigQuery, Redshift, Databricks and other cloud-only destinations have not been tested, because they need an account.
 - Without the pin in step 4, the gate can be removed without a warning, by Airbyte's updater or by anyone who updates the connector.
   Only one upgrade has been tested, from 2.5.0 to 2.6.1.
 - Refuses connections that move records over sockets (`DATA_CHANNEL_MEDIUM=SOCKET`), because it cannot see those records.
