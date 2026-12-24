@@ -259,6 +259,7 @@ function quarantine(c) {
         records.map((r) => h("pre", { class: "data" }, JSON.stringify(r.data, null, 1)))))) : null];
   });
   return h("section", {}, h("h2", {}, "In quarantine"), h("p", { class: "soft" }, "Records from all syncs that did not fit the schema. They were not delivered. " + (me.role === "viewer" ? "An operator or an admin can open them." : "Showing them reveals customer data, and is logged with your name.")),
+    c.encrypted ? null : h("p", { class: "hold state" }, "These records are stored unencrypted. To encrypt them, whoever runs the gate can create a key with pipeline-gate create-key."),
     h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Stream"), h("th", {}, "Problem"), h("th", { class: "num" }, "Records"), h("th", {}))), h("tbody", {}, rows))));
 }
 

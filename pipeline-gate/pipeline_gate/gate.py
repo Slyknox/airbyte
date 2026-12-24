@@ -75,7 +75,7 @@ class Batch:
         self.filled: Counter[str] = Counter()
         self.unknown: Counter[tuple[str, str]] = Counter()
         self.errors: Counter[str] = Counter()
-        self.quarantine: list[bytes] = []
+        self.quarantine: list[dict[str, Any]] = []
         self.lines: IO[bytes] = tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES)
 
 
@@ -197,8 +197,7 @@ class Gate:
         else:
             batch.errors[error] += 1
             batch.quarantine.append(
-                canonical({"run_id": self.run_id, "at": now(), "stream": key, "error": error, "message": line.decode().rstrip("\n")})
-                + b"\n"
+                {"run_id": self.run_id, "at": now(), "stream": key, "error": error, "message": line.decode().rstrip("\n")}
             )
 
     def _state(self, line: bytes, state: dict[str, Any]) -> None:

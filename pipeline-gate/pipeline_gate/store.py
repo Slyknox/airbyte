@@ -1,4 +1,4 @@
-"""Durable gate state: learned baseline, quarantine file, and a hash-chained receipt log."""
+"""Durable gate state: learned baseline, quarantine file (encrypted if there is a key), and a hash-chained receipt log."""
 
 from __future__ import annotations
 
@@ -9,7 +9,9 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 from statistics import median
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
+
+from pipeline_gate import vault
 
 
 HISTORY_LIMIT = 30
@@ -85,18 +87,51 @@ class Store:
 
     # Quarantine
 
-    def append_quarantine(self, lines: list[bytes]) -> None:
-        if lines:
-            self._append(self.quarantine_path, b"".join(lines))
+    # Either every entry in the file is encrypted or none is, so the first one tells.
+
+    def _first_is_sealed(self) -> Optional[bool]:
+        entry = next(self.read_quarantine(), None)
+        return None if entry is None else "sealed" in entry
+
+    def _key(self) -> Optional[Any]:
+        try:
+            key = vault.public_key(self.directory.parent)
+        except (vault.KeyProblem, OSError, ValueError) as e:
+            raise StoreError(f"quarantined records cannot be encrypted: {e}") from e
+        if key is None and self._first_is_sealed():
+            raise StoreError(
+                f"earlier quarantined records are encrypted, but {self.directory.parent / vault.PUBLIC_NAME} is missing; restore it"
+            )
+        return key
+
+    def prepare_quarantine(self) -> bool:
+        """Call with the lock, before a sync: finds key problems while nothing has been read yet, and encrypts what was written before
+        there was a key. Returns whether records will be encrypted."""
+        key = self._key()
+        if key and self._first_is_sealed() is False:
+            self.replace_quarantine(self.read_quarantine())
+        return key is not None
+
+    def append_quarantine(self, entries: list[dict[str, Any]]) -> None:
+        if entries:
+            self._append(self.quarantine_path, b"".join(self._protected(entries)))
+
+    def _protected(self, entries: Iterable[dict[str, Any]]) -> Iterator[bytes]:
+        key = self._key()
+        for entry in entries:
+            yield canonical(vault.seal(entry, key) if key and "sealed" not in entry else entry) + b"\n"
 
     def read_quarantine(self) -> Iterator[dict[str, Any]]:
         if self.quarantine_path.exists():
             with open(self.quarantine_path, "rb") as handle:
-                for line in handle:
-                    yield json.loads(line)
+                for number, line in enumerate(handle, 1):
+                    try:
+                        yield json.loads(line)
+                    except ValueError as e:
+                        raise StoreError(f"line {number} of {self.quarantine_path} is damaged or still being written") from e
 
-    def replace_quarantine(self, entries: list[dict[str, Any]]) -> None:
-        self._replace(self.quarantine_path, b"".join(canonical(e) + b"\n" for e in entries))
+    def replace_quarantine(self, entries: Iterable[dict[str, Any]]) -> None:
+        self._replace(self.quarantine_path, self._protected(entries))
 
     # Receipts
 
@@ -128,15 +163,15 @@ class Store:
         return None
 
     @staticmethod
-    def _append(path: Path, payload: bytes) -> None:
+    def _append(path: Path, payload: bytes | Iterable[bytes]) -> None:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "ab") as handle:
-            handle.write(payload)
+            handle.writelines([payload] if isinstance(payload, bytes) else payload)
             handle.flush()
             os.fsync(handle.fileno())
 
     @staticmethod
-    def _replace(path: Path, payload: bytes) -> None:
+    def _replace(path: Path, payload: bytes | Iterable[bytes]) -> None:
         temporary = path.with_suffix(path.suffix + ".tmp")
         temporary.unlink(missing_ok=True)
         Store._append(temporary, payload)

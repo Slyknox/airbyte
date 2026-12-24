@@ -1,4 +1,5 @@
-"""Checks that a person can sign in to the console inside a gated image, see a blocked sync and resolve it.
+"""Checks that a person can sign in to the console inside a gated image, see a blocked sync and resolve it,
+and that quarantined records are encrypted for everybody but the console.
 
 python evidence/run_console.py --gated airbyte/destination-postgres:3.0.24-gated
 
@@ -16,20 +17,23 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 
 
 GATE = "/opt/pipeline-gate/pipeline-gate"
-FIELDS = {"id": {"type": "integer"}, "email": {"type": ["null", "string"]}}
+SECRET = "not-a-number-7f3a"
+FIELDS = {"id": {"type": "integer"}, "amount": {"type": "number"}, "email": {"type": ["null", "string"]}}
 STREAM = {"name": "users", "json_schema": {"type": "object", "properties": FIELDS}, "supported_sync_modes": ["full_refresh"]}
 CATALOG = {"streams": [{"stream": STREAM, "sync_mode": "full_refresh", "destination_sync_mode": "overwrite"}]}
 
 
-def sync(email: object) -> str:
+def sync(email: object, bad: bool = False) -> str:
     descriptor = {"name": "users"}
     records = [{"type": "RECORD", "record": {"stream": "users", "emitted_at": 1, "data": {"id": i, "email": email}}} for i in range(100)]
+    records[0]["record"]["data"]["amount"] = SECRET if bad else 1
     state = {"type": "STREAM", "stream": {"stream_descriptor": descriptor, "stream_state": {}}, "sourceStats": {"recordCount": 100}}
     status = {"type": "STREAM_STATUS", "emitted_at": 1, "stream_status": {"stream_descriptor": descriptor, "status": "COMPLETE"}}
     return "\n".join(json.dumps(m) for m in (*records, {"type": "STATE", "state": state}, {"type": "TRACE", "trace": status})) + "\n"
@@ -54,12 +58,28 @@ def main() -> int:
         (root / "catalog.json").write_text(json.dumps(CATALOG))
         base = ["docker", "run", "--rm", "-i", "--user", str(os.getuid() or 1000), "--entrypoint", GATE, "-v", f"{root}:/state"]
 
-        def gate(email: object) -> int:
+        def gate(email: object, bad: bool = False) -> int:
             command = [*base, image, "filter", "--catalog", "/state/catalog.json", "--state-dir", "/state/orders"]
-            return subprocess.run(command, input=sync(email), capture_output=True, text=True).returncode
+            return subprocess.run(command, input=sync(email, bad), capture_output=True, text=True).returncode
 
+        def stored() -> str:
+            show = [*base[:-3], "sh", *base[-2:], image, "-c", "cat /state/orders/quarantine.jsonl"]
+            return subprocess.run(show, capture_output=True, text=True).stdout
+
+        passed = gate("a@b.c", bad=True) == 0
+        check("a record of the wrong type is quarantined, unencrypted without a key", passed and SECRET in stored())
+        make = subprocess.run([*base, image, "create-key", "--state-root", "/state", "--private-key", "-"], capture_output=True, text=True)
+        keys = Path(directory) / "keys"
+        keys.mkdir()
+        (keys / "quarantine.key").write_text(make.stdout)
+        check("creating a key encrypts the record", make.returncode == 0 and '"sealed"' in stored() and SECRET not in stored())
+        check(
+            "the next one is encrypted at once", gate("a@b.c", bad=True) == 0 and stored().count('"sealed"') == 2 and SECRET not in stored()
+        )
         check("three good syncs pass, then an emptied field is blocked", [gate("a@b.c") for _ in range(3)] + [gate(None)] == [0, 0, 0, 3])
         serve = [*base[:2], "-d", "--name", name, "--network", "host", *base[4:], image, "console", "--state-root", "/state", "--port", "0"]
+        serve[-6:-6] = ["-v", f"{keys}:/keys:ro"]
+        serve += ["--private-key", "/keys/quarantine.key"]
         subprocess.run(serve, check=True, capture_output=True)
         try:
             link = None
@@ -92,6 +112,10 @@ def main() -> int:
             session = json.loads(call("/api/sign-in", {"name": "Ana", "password": first["password"]}))["session"]
             check("the first admin can create an account and sign in", bool(session))
             check("the console shows the block", json.loads(call("/api/connections"))[0]["state"] == "blocked")
+            error = json.loads(call("/api/connections/orders"))["quarantine"][0]["error"]
+            query = urllib.parse.urlencode({"stream": "users", "error": error})
+            opened = json.loads(call(f"/api/connections/orders/records?{query}"))
+            check("the console opens the encrypted records", [r["data"]["amount"] for r in opened] == [SECRET] * 2)
             body = {"stream": "users", "field": "email", "reason": "evidence"}
             view = json.loads(call("/api/connections/orders/accept", body))
             check(

@@ -27,10 +27,14 @@ spec:
             - /opt/pipeline-gate/pipeline-gate
             - console
             - --state-root=/local/pipeline-gate
+            - --private-key=/keys/quarantine.key
             # - --url=https://gate.example.com
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 512Mi}}
-          volumeMounts: [{name: local, mountPath: /local}]
+          volumeMounts: [{name: local, mountPath: /local}, {name: key, mountPath: /keys, readOnly: true}]
       volumes:
         - name: local
           persistentVolumeClaim: {claimName: airbyte-local-pvc}
+        # The private key that opens quarantined records. The README says how to make it. The console also starts without it.
+        - name: key
+          secret: {secretName: pipeline-gate-key, optional: true}

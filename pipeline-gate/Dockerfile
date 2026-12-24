@@ -13,11 +13,12 @@ FROM python:3.13-bullseye AS gate
 # Behind a proxy that re-signs HTTPS, add: --secret id=ca,src=/path/to/ca-bundle.crt
 RUN --mount=type=secret,id=ca \
     if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca; fi \
-    && pip install --no-cache-dir pyinstaller==6.16.0
+    && pip install --no-cache-dir pyinstaller==6.16.0 pynacl==1.6.2
 WORKDIR /build
 COPY pipeline_gate ./pipeline_gate
 RUN printf 'import sys\nfrom pipeline_gate.cli import main\nsys.exit(main())\n' > pipeline-gate.py \
-    && pyinstaller --add-data pipeline_gate/console.html:pipeline_gate --onedir --noconfirm --log-level WARN pipeline-gate.py \
+    && pyinstaller --add-data pipeline_gate/console.html:pipeline_gate --recursive-copy-metadata pynacl \
+        --hidden-import _cffi_backend --onedir --noconfirm --log-level WARN pipeline-gate.py \
     && mkdir state
 
 FROM ${DESTINATION_IMAGE}

@@ -6,7 +6,7 @@ between an Airbyte source and destination and holds each checkpoint until the re
 **The guarantee:** a checkpoint is forwarded only after every record behind it has been forwarded or written to quarantine on
 disk. A checkpoint that fails is withheld, so the source reads that data again next time and nothing is skipped.
 
-It is original code with no dependencies. It speaks the Airbyte protocol over stdin and stdout and contains no Airbyte code.
+It is original code with one dependency, PyNaCl, for encryption. It speaks the Airbyte protocol over stdin and stdout and contains no Airbyte code.
 
 ## Use it
 
@@ -191,6 +191,47 @@ Add `--url` here too if the console has a web address.
   records.
 - Give connections readable names with `names` in `alerts.json`.
 
+## Encrypt quarantined records
+
+Quarantined records are whole records from your source. Until you create a key, they are stored unencrypted, and the sync log and the console
+say so. With a key:
+
+```bash
+pipeline-gate create-key --state-root ./gate --private-key ./quarantine.key
+```
+
+This makes a key pair. The public key goes into the state root, where every sync finds it. Records that are already in quarantine are
+encrypted too; a connection that is syncing at that moment follows at its next sync. Give the private key to the commands that open records:
+`console --private-key` and `replay --private-key`.
+
+Inside Airbyte, with the console running, create the key, give it to the console as a secret, and restart the console:
+
+```bash
+kubectl -n airbyte exec deploy/pipeline-gate-console -- /opt/pipeline-gate/pipeline-gate create-key \
+  --state-root /local/pipeline-gate --private-key - > quarantine.key
+```
+
+```bash
+kubectl -n airbyte create secret generic pipeline-gate-key --from-file=quarantine.key
+```
+
+```bash
+kubectl -n airbyte rollout restart deploy/pipeline-gate-console
+```
+
+Then move `quarantine.key` to where you keep other secrets. **Without it, nobody can read the encrypted records, and it cannot be recovered.**
+
+- Syncs hold only the public key. Neither a sync nor a copy of the state volume can open the records.
+- Stream, time, reason and number of quarantined records stay readable. They never contain a record's values.
+- If the public key is damaged, or missing after records were encrypted, the sync stops before the destination starts.
+- For a new key, use `--replace`. Old records still need the old private key, so keep both lines in the key file. With `--private-key FILE`,
+  the new line is added for you. With `-`, append the output to the file and replace the secret.
+- Whoever can write to the state volume can put their own public key there, or add records. Encryption does not protect against that.
+- Deleting the unencrypted file does not wipe the disk or old backups of the volume.
+- During a sync, records wait in unnamed temporary files on the connector's own disk if they do not fit in 32 MB of memory. Those are not
+  encrypted, and disappear with the sync.
+- The encryption is a libsodium sealed box (X25519, XSalsa20-Poly1305).
+
 ## What it checks
 
 | Check | Result | Needs history |
@@ -234,11 +275,12 @@ Settings: `max_invalid_rate`, `min_records`, `max_fill_drop`, `on_unknown_field`
 | `replay --commit` | Print quarantined records that pass the current contract, and remove them from quarantine |
 | `reconcile --counts counts.json` | Compare delivered records with rows that landed, to catch loss inside the destination |
 | `accept --stream S --field F --reason R` | Record that a flagged change is legitimate, and relearn |
+| `create-key --state-root D --private-key FILE` | Encrypt quarantined records |
 | `console --state-root D` | Show all connections in a web page |
 | `console-link --state-root D --name N` | Print a link with which a person sets a password for the console |
 | `verify` | Check that no receipt has been edited or removed from the middle of the log |
 
-Receipts never contain record values. `quarantine.jsonl` contains whole records, so protect it like the source data.
+Receipts never contain record values. `quarantine.jsonl` contains whole records, so [encrypt it](#encrypt-quarantined-records).
 
 ## Evidence
 
@@ -299,7 +341,8 @@ After that upgrade no sync started, with or without the gate: Airbyte had moved 
 workspace in the old one. Setting the workspace's `dataplaneGroupId` to the `AUTO` group fixed it.
 
 `evidence/run_console.py` checks the console in each of the eleven images: nothing is shown without signing in, the first admin creates an
-account, a sync with an emptied `email` is blocked, the admin accepts the change, and the next sync passes.
+account, a sync with an emptied `email` is blocked, the admin accepts the change, and the next sync passes. It also checks that creating a
+key encrypts earlier and new quarantined records, and that the console can open them.
 
 These were done with a browser inside Airbyte 2.6.1 with Postgres:
 
@@ -308,10 +351,14 @@ These were done with a browser inside Airbyte 2.6.1 with Postgres:
 | Emptied `email` blocked, then accepted through the port-forward (before accounts were added) | Next sync landed all 2,000 records |
 | Admin invites an operator over HTTPS, through Traefik 3.3 with `deploy/console-https.yaml` | Operator signs in with the link |
 | Source returns no users, blocked, then accepted by the operator | Log names the operator, next sync passes |
+| Key created with the commands above while 40 unencrypted records were in quarantine | All 40 encrypted |
+| 1% of records mistyped | 1,980 rows land, 20 encrypted; an operator opens them in the console |
+| Public key removed | Next sync fails with a message that names the missing file, earlier rows intact; passes once it is restored |
 
 Nobody outside the project has used the console yet, and no outside security review has been done.
 
-`evidence/bench.py` measures about 76,000 records per second (34 MB/s) on one core with 20-field records.
+`evidence/bench.py` measures about 76,000 records per second (34 MB/s) on one core with 20-field records. Encrypting a
+quarantined record takes about 0.06 milliseconds.
 
 ## Limits
 

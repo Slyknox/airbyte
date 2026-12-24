@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from pipeline_gate import alerts, connector, console
+from pipeline_gate import alerts, connector, console, vault
 from pipeline_gate.accounts import ROLES, AccountError, Accounts
 from pipeline_gate.contract import ContractError, compile_contract
 from pipeline_gate.gate import now
@@ -68,7 +68,7 @@ def cmd_test_alerts(args: argparse.Namespace) -> int:
 
 
 def cmd_console(args: argparse.Namespace) -> int:
-    server = console.serve(Path(args.state_root), args.port, args.url)
+    server = console.serve(Path(args.state_root), args.port, args.url, args.private_key)
     log(f"the console is at {server.address}")
     if server.accounts.needs_setup():
         log(f"create the first admin account at {server.address}/#link={server.accounts.setup_token}")
@@ -76,6 +76,26 @@ def cmd_console(args: argparse.Namespace) -> int:
         server.serve_forever()
     except KeyboardInterrupt:
         server.server_close()
+    return OK
+
+
+def cmd_create_key(args: argparse.Namespace) -> int:
+    root = Path(args.state_root)
+    if not root.is_dir():
+        raise StoreError(f"{root} is not a directory")
+    path = None if args.private_key == "-" else Path(args.private_key)
+    name, line = vault.create(root, path, args.replace)
+    if path is None:
+        print(line, flush=True)
+    vault.install(root, line)
+    log(f"new quarantined records are now encrypted with key {name}; without the private key nobody can read them, so keep a copy safe")
+    for directory in sorted(d for d in root.iterdir() if (d / "quarantine.jsonl").is_file()):
+        store = Store(directory)
+        try:
+            with store.lock():
+                store.prepare_quarantine()
+        except StoreError as e:
+            log(f"earlier records of {directory.name} will be encrypted at the start of its next sync: {e}")
     return OK
 
 
@@ -96,6 +116,7 @@ def cmd_replay(args: argparse.Namespace) -> int:
         remaining, released = [], 0
         for entry in store.read_quarantine():
             contract = contracts.get(entry["stream"])
+            entry = vault.unseal(entry, args.private_key)
             message = json.loads(entry["message"])
             error = contract.validate(message["record"].get("data")) if contract else "stream is not in the catalog"
             if error:
@@ -187,6 +208,7 @@ def parser() -> argparse.ArgumentParser:
     w.add_argument("--hold-run", action="store_true", help="do not start the destination until the whole sync has passed")
     w.add_argument("--alerts", help="JSON file that says where to send alerts")
     w.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND")
+    r.add_argument("--private-key", type=Path, help="file with the private key, if records are encrypted")
     r.add_argument("--commit", action="store_true", help="remove the printed records from quarantine")
     c = add("reconcile", cmd_reconcile, "compare the last run with destination row counts")
     c.add_argument("--counts", required=True, help='JSON file: {"stream": rows landed by the last run}')
@@ -201,6 +223,12 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--state-root", required=True, help="directory that holds the state directories of all connections")
     c.add_argument("--port", type=int, default=8700)
     c.add_argument("--url", help="https address at which a proxy serves the console, to open it to other machines")
+    c.add_argument("--private-key", type=Path, help="file with the private key, to open encrypted records")
+    e = sub.add_parser("create-key", help="encrypt quarantined records from now on, and those already there")
+    e.set_defaults(fn=cmd_create_key)
+    e.add_argument("--state-root", required=True)
+    e.add_argument("--private-key", required=True, help="file to save the private key in, or - to print it")
+    e.add_argument("--replace", action="store_true", help="use a new key for new records; the old private key stays needed for old ones")
     k = sub.add_parser("console-link", help="print a link with which a person sets a password for the console")
     k.set_defaults(fn=cmd_console_link)
     k.add_argument("--state-root", required=True)
@@ -222,6 +250,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser().parse_args(argv)
     try:
         return args.fn(args)
-    except (ContractError, StoreError, AccountError) as e:
+    except (ContractError, StoreError, AccountError, vault.KeyProblem) as e:
         log(f"error: {e}")
         return USAGE

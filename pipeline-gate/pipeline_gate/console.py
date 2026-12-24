@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from pipeline_gate import vault
 from pipeline_gate.accounts import ROLES, AccountError, Accounts, NotSignedIn
 from pipeline_gate.alerts import ACCEPTABLE, classify
 from pipeline_gate.gate import now
@@ -80,8 +81,9 @@ def overview(name: str, title: str, receipts: list[dict[str, Any]]) -> dict[str,
 
 
 class Console:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, private_key: Optional[Path]) -> None:
         self.root = root
+        self.private_key = private_key  # Read each time it is needed, so that it can be added or replaced without a restart.
 
     def titles(self) -> dict[str, str]:
         """Readable names from the alert settings. Nothing else in that file may leave it: it holds passwords."""
@@ -141,6 +143,7 @@ class Console:
             ]
         groups = Counter((e["stream"], e["error"]) for e in store.read_quarantine())
         view["quarantine"] = [{"stream": s, "error": e, "count": n} for (s, e), n in groups.most_common(50)]
+        view["encrypted"] = (self.root / vault.PUBLIC_NAME).exists()
         return view
 
     def records(self, name: str, stream: str, error: str) -> list[dict[str, Any]]:
@@ -148,7 +151,11 @@ class Console:
         for entry in self.store(name).read_quarantine():
             if (entry["stream"], entry["error"]) == (stream, error):
                 newest = [*newest[-RECORDS_SHOWN + 1 :], entry]
-        return [{"at": e["at"], "data": json.loads(e["message"])["record"].get("data")} for e in reversed(newest)]
+        try:
+            opened = [vault.unseal(e, self.private_key) for e in reversed(newest)]
+        except vault.KeyProblem as e:
+            raise Problem(409, str(e)) from None
+        return [{"at": e["at"], "data": json.loads(e["message"])["record"].get("data")} for e in opened]
 
     def accept(self, name: str, body: dict[str, Any], by: str) -> None:
         stream, field, reason = body.get("stream"), body.get("field"), body.get("reason")
@@ -202,8 +209,6 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(401, str(e))
         except AccountError as e:
             self.fail(400, str(e))
-        except ValueError:
-            self.fail(500, "The quarantine cannot be read. If a sync is running, try again in a moment.")
         except (StoreError, OSError) as e:
             self.fail(500, str(e))
 
@@ -306,11 +311,11 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, root: Path, port: int, url: Optional[str]) -> None:
+    def __init__(self, root: Path, port: int, url: Optional[str], private_key: Optional[Path]) -> None:
         # Checked before anything listens.
         host = urlsplit(address(url, port)).hostname
         self.hosts = {"127.0.0.1", "localhost", host}
-        self.console, self.accounts = Console(root), Accounts(root)
+        self.console, self.accounts = Console(root, private_key), Accounts(root)
         super().__init__(("0.0.0.0" if url else "127.0.0.1", port), Handler)
         self.address = address(url, self.server_port)
 
@@ -324,10 +329,10 @@ def address(url: Optional[str], port: int) -> str:
     return f"https://{parts.netloc}"
 
 
-def serve(root: Path, port: int, url: Optional[str] = None) -> Server:
+def serve(root: Path, port: int, url: Optional[str] = None, private_key: Optional[Path] = None) -> Server:
     if not root.is_dir():
         raise StoreError(f"{root} is not a directory")
     try:
-        return Server(root, port, url)
+        return Server(root, port, url, private_key)
     except OSError as e:
         raise StoreError(f"cannot listen on port {port}: {e.strerror}") from None

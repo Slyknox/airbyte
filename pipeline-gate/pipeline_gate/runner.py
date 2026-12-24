@@ -54,10 +54,14 @@ def exit_code(receipt: dict[str, Any]) -> int:
 def run_gate(
     sink: IO[bytes], catalog: str, store: Store, contract: Optional[str], log: Log, learn: bool = True, durable: bool = True
 ) -> dict[str, Any]:
+    encrypted = store.prepare_quarantine()
     contracts, skipped = compile_contract(load_json(catalog), load_json(contract))
     for item in skipped:
         log(f"warning: schema keyword not enforced: {item}")
-    return Gate(contracts, store, sink, learn=learn, durable=durable).run(sys.stdin.buffer)
+    receipt = Gate(contracts, store, sink, learn=learn, durable=durable).run(sys.stdin.buffer)
+    if not encrypted and any(s["quarantined"] for s in receipt["streams"].values()):
+        log("warning: quarantined records are stored unencrypted; to encrypt them, run pipeline-gate create-key")
+    return receipt
 
 
 def run_env() -> dict[str, str]:
@@ -107,6 +111,7 @@ def deliver(
     command: list[str], store: Store, contract: Optional[str], *, hold: bool, log: Log, learn: bool = True, durable: bool = True
 ) -> tuple[int, dict[str, Any]]:
     """Feeds stdin through the gate into a destination. With `hold`, the destination starts only once the whole sync has passed."""
+    store.prepare_quarantine()  # Also here, because a destination that has started could take a failure for an empty sync.
     catalog = option(command, "--catalog")
     if hold:
         with tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES) as held:
