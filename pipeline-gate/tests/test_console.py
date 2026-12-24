@@ -8,9 +8,10 @@ from test_connector import Image
 from test_gate import rec, state, status
 
 from pipeline_gate import console
-from pipeline_gate.store import Store
+from pipeline_gate.store import Store, StoreError
 
 
+PASSWORD = "correct horse battery"
 NAME = "11111111-2222"
 GOOD = [*(rec(i) for i in range(100)), state(1, count=100), status("COMPLETE")]
 EMPTY = [*(rec(i, email=None) for i in range(100)), state(1, count=100), status("COMPLETE")]
@@ -24,19 +25,30 @@ class Browser:
         self.root = tmp_path / "volume"
         self.root.mkdir()
         self.server = console.serve(self.root, 0)
-        self.key = self.server.key
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.session = ""
+        self.session = self.api("link/use", {"link": self.server.accounts.setup_token, "name": "Ana", "password": PASSWORD})[1]["session"]
 
     def raw(self, method, path, body=None, **headers):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
-        headers = {"X-Console-Key": self.key, **{k.replace("_", "-"): v for k, v in headers.items()}}
+        headers = {"X-Console-Session": self.session, "Content-Type": "application/json", **{k.replace("_", "-"): v for k, v in headers.items()}}
         connection.request(method, path, None if body is None else json.dumps(body), headers)
         response = connection.getresponse()
         return response, response.read().decode()
 
-    def call(self, path, body=None):
-        response, text = self.raw("GET" if body is None else "POST", "/api/connections" + path, body)
+    def api(self, path, body=None, session=None):
+        response, text = self.raw(
+            "GET" if body is None else "POST", "/api/" + path, body, X_Console_Session=self.session if session is None else session
+        )
         return response.status, json.loads(text)
+
+    def call(self, path, body=None):
+        return self.api("connections" + path, body)
+
+    def add(self, name, role):
+        """Invites a person, lets them choose a password, and returns their session."""
+        link = self.api("people", {"name": name, "role": role})[1]["link"]
+        return self.api("link/use", {"link": link, "password": PASSWORD}, session="")[1]["session"]
 
     def syncs(self, *runs):
         return [self.image.write(m)[0] for m in runs]
@@ -63,7 +75,7 @@ def test_a_person_resolves_a_block_and_the_next_sync_passes(web):
 
     code, view = accept(web)
     assert (code, view["state"], view["log_problem"]) == (200, "accepted", None)
-    assert view["decisions"][0]["reason"] == "moved to another table"
+    assert (view["decisions"][0]["reason"], view["decisions"][0]["by"]) == ("moved to another table", "Ana")
     assert web.syncs(EMPTY) == [0]
     assert web.call(f"/{NAME}")[1]["state"] == "passed"
 
@@ -101,14 +113,75 @@ def test_record_values_appear_only_when_asked_for(web):
     assert record["data"]["amount"] == "SECRETVALUE"
 
 
-def test_every_call_needs_the_key(web):
+CALLS = {
+    # path, body, and the least powerful role that may use it
+    "me": (None, "viewer"),
+    "connections": (None, "viewer"),
+    f"connections/{NAME}": (None, "viewer"),
+    f"connections/{NAME}/records?stream=users&error=x": (None, "operator"),
+    f"connections/{NAME}/accept": ({"stream": "users", "field": "email", "reason": "r"}, "operator"),
+    "people": (None, "admin"),
+    "people ": ({"name": "New", "role": "admin"}, "admin"),
+    "people/Ana/link": ({}, "admin"),
+    "people/Ana/role": ({"role": "viewer"}, "admin"),
+    "people/Vic/remove": ({}, "admin"),
+}
+
+
+def test_every_call_needs_a_session(web):
     web.syncs(GOOD)
-    for method, path in (("GET", ""), ("GET", f"/{NAME}"), ("GET", f"/{NAME}/records?stream=users&error=x"), ("POST", f"/{NAME}/accept")):
-        for key in ("", "wrong", "é"):
-            response, text = web.raw(method, "/api/connections" + path, {} if method == "POST" else None, X_Console_Key=key)
-            assert response.status == 401 and NAME not in text
-    page = web.raw("GET", "/", X_Console_Key="")[1]
-    assert web.key not in page and NAME not in page
+    for path, (body, _) in CALLS.items():
+        for session in ("", "wrong", "\xe9"):
+            code, answer = web.api(path.strip(), body, session=session)
+            assert (code, answer) == (401, {"error": "Sign in to continue."})
+    page = web.raw("GET", "/", X_Console_Session="")[1]
+    assert web.server.accounts.setup_token not in page and NAME not in page
+
+
+def test_each_role_may_do_only_its_own_part(web):
+    web.syncs(GOOD, GOOD, GOOD, EMPTY)
+    sessions = {"viewer": web.add("Vic", "viewer"), "operator": web.add("Olu", "operator"), "admin": web.add("Ada", "admin")}
+    ranks = list(sessions)
+    for role, session in sessions.items():
+        for path, (body, least) in CALLS.items():
+            if ranks.index(role) < ranks.index(least):
+                assert web.api(path.strip(), body, session=session)[0] == 403, (role, path)
+    assert web.api(f"connections/{NAME}")[1]["state"] == "blocked", "nothing that was refused may have happened"
+    assert [p["name"] for p in web.api("people")[1]["people"]] == ["Ada", "Ana", "Olu", "Vic"]
+    body = CALLS[f"connections/{NAME}/accept"][0]
+    assert web.api(f"connections/{NAME}/accept", body, session=sessions["operator"])[1]["decisions"][0]["by"] == "Olu"
+
+
+def test_a_request_from_another_website_is_refused(web):
+    for kind in ("text/plain", "application/x-www-form-urlencoded", ""):
+        assert web.raw("POST", "/api/sign-in", {"name": "Ana", "password": PASSWORD}, Content_Type=kind)[0].status == 415
+    assert web.raw("POST", "/api/sign-in", {"name": "Ana", "password": "\ud800"})[0].status == 400
+
+
+def test_opening_records_is_logged_with_the_name(web):
+    web.syncs(GOOD, INVALID)
+    olu = web.add("Olu", "operator")
+    [group] = web.call(f"/{NAME}")[1]["quarantine"]
+    assert web.api(f"connections/{NAME}/records?stream=users&error={quote(group['error'])}", session=olu)[0] == 200
+    seen = web.api("people")[1]
+    assert (seen["activity"][0]["by"], seen["activity"][0]["action"]) == ("Olu", f"opened quarantined records of users in {NAME}")
+    assert seen["log_problem"] is None and "SECRETVALUE" not in json.dumps(seen)
+    assert [c["id"] for c in web.call("")[1]] == [NAME], "the console's own directory is not a connection"
+
+
+def test_with_an_https_address_other_machines_may_connect_under_that_name_only(tmp_path):
+    server = console.serve(tmp_path, 0, "https://Gate.example.com/")
+    try:
+        assert server.server_address[0] == "0.0.0.0" and server.address == "https://Gate.example.com"
+        assert server.hosts == {"127.0.0.1", "localhost", "gate.example.com"}
+    finally:
+        server.server_close()
+    for url in ("http://gate.example.com", "gate.example.com", "https://", "https://gate.example.com/path", "https://a:b@gate.example.com"):
+        with pytest.raises(StoreError):
+            console.serve(tmp_path, 0, url)
+    server = console.serve(tmp_path, 0)
+    assert server.server_address[0] == "127.0.0.1"
+    server.server_close()
 
 
 def test_a_foreign_host_name_is_refused(web):

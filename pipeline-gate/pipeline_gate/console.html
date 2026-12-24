@@ -32,6 +32,19 @@ h1:focus { outline: none; }
 nav { border-right: 1px solid var(--line); padding: 24px 16px; }
 .brand { font-weight: 700; padding: 0 12px 20px; }
 nav ul { list-style: none; padding: 0; display: grid; gap: 4px; }
+#account { border-top: 1px solid var(--line); margin-top: 20px; padding: 16px 12px 0; display: grid; gap: 10px; }
+.link { background: none; border: 0; padding: 0; min-height: 32px; text-align: left; text-decoration: underline; text-underline-offset: 3px; }
+.alone { grid-template-columns: minmax(0, 1fr); }
+.alone nav { display: none; }
+.alone main { width: 100%; max-width: 480px; margin: 0 auto; padding-top: 12vh; }
+.alone .brand { padding: 0; }
+.people td { vertical-align: middle; }
+.field { display: grid; gap: 6px; }
+.new { display: flex; flex-wrap: wrap; gap: 14px; align-items: end; max-width: none; }
+.new .field { flex: 1 1 220px; }
+.new + dl { display: grid; gap: 4px; }
+dl div { display: flex; gap: 8px; } dt { font-weight: 600; min-width: 76px; }
+td .quiet + .quiet { margin-left: 8px; }
 .pick { width: 100%; text-align: left; background: none; border: 0; border-radius: 8px; padding: 10px 12px; min-height: 44px; }
 .pick:hover { background: color-mix(in srgb, var(--panel) 60%, transparent); }
 .pick[aria-current] { background: var(--panel); }
@@ -61,7 +74,7 @@ button:disabled { opacity: .55; cursor: default; }
 .buttons { display: flex; flex-wrap: wrap; gap: 10px; }
 form { display: grid; gap: 10px; max-width: 560px; }
 label { font-weight: 600; }
-input { width: 100%; padding: 10px 12px; min-height: 44px; border: 1px solid var(--soft); border-radius: 8px; background: var(--page); }
+input, select { font: inherit; color: inherit; width: 100%; padding: 10px 12px; min-height: 44px; border: 1px solid var(--soft); border-radius: 8px; background: var(--page); }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
 th { text-align: left; font-size: 14px; font-weight: 600; color: var(--soft); padding: 0 20px 8px 0; white-space: nowrap; }
@@ -81,7 +94,7 @@ pre { margin: 0; padding: 12px; background: var(--page); border-radius: 8px; whi
 </head>
 <body>
 <div class="app">
-  <nav aria-label="Connections"><p class="brand">Pipeline Gate</p><ul id="list"></ul></nav>
+  <nav aria-label="Connections"><p class="brand">Pipeline Gate</p><ul id="list"></ul><div id="account"></div></nav>
   <main id="main" aria-live="polite"></main>
 </div>
 <script nonce="NONCE">
@@ -121,26 +134,33 @@ const CHECKS = {
   record: () => ["Some records do not fit the schema", "The other records were delivered. Correct these at the source."],
 };
 
-let key = "", list = [], detail = null, selected = null, shown = "", form = null, open = {};
+const ROLES = {
+  viewer: "Sees connections and why syncs were blocked",
+  operator: "Also accepts changes and opens quarantined records",
+  admin: "Also manages people",
+};
+let session = "", me = null, screen = "connections", list = [], detail = null, selected = null, shown = "", form = null, open = {};
 
+class SignedOut extends Error {}
 async function api(path, body) {
   let response;
   try {
-    response = await fetch("/api/connections" + path, {
-      method: body ? "POST" : "GET", body: body && JSON.stringify(body), headers: { "X-Console-Key": key },
+    response = await fetch("/api/" + path, {
+      method: body ? "POST" : "GET", body: body && JSON.stringify(body), headers: { "X-Console-Session": session, ...(body && { "Content-Type": "application/json" }) },
     });
   } catch {
     throw new Error("The console does not answer. Check that it is still running, then reload this page.");
   }
   const answer = await response.json();
+  if (response.status === 401) { forget(); signIn(session ? "You have been signed out. Sign in again." : ""); session = ""; throw new SignedOut(); }
   if (!response.ok) throw new Error(answer.error);
   return answer;
 }
-const at = (id) => "/" + encodeURIComponent(id);
+const at = (id) => "connections/" + encodeURIComponent(id);
 
 function drawList() {
   $("list").replaceChildren(...list.map((c) => h("li", {},
-    h("button", { class: "pick", type: "button", "aria-current": c.id === selected && "true", onclick: () => choose(c.id) },
+    h("button", { class: "pick", type: "button", "aria-current": screen === "connections" && c.id === selected && "true", onclick: () => choose(c.id) },
       h("b", {}, c.title), h("span", { class: "small " + STATES[c.state][1] }, STATES[c.state][0])))));
 }
 
@@ -162,6 +182,7 @@ function strip(s) {
 function acceptance(stream, f) {
   if (f.accepted) return h("p", { class: "state hold" }, "Accepted. The next sync will let it through and learn from it.");
   if (!f.acceptable || f.severity !== "block") return null;
+  if (me.role === "viewer") return h("p", {}, "If the change is intended, an operator or an admin can accept it.");
   const id = JSON.stringify([detail.id, stream, f.field]);
   const what = f.field ? `an empty ${f.field}` : "this number of records";
   if (!form || form.id !== id) {
@@ -179,6 +200,7 @@ function acceptance(stream, f) {
       draw();
       return $("title").focus();
     } catch (e) {
+      if (e instanceof SignedOut) return;
       form.busy = false; form.error = e.message;
     }
     draw();
@@ -227,16 +249,16 @@ function quarantine(c) {
     const toggle = async () => {
       if (records) { delete open[id]; return draw(); }
       try { open[id] = await api(`${at(c.id)}/records?stream=${encodeURIComponent(q.stream)}&error=${encodeURIComponent(q.error)}`); }
-      catch (e) { open[id] = e.message; }
+      catch (e) { if (e instanceof SignedOut) return; open[id] = e.message; }
       draw();
     };
     return [h("tr", {}, h("td", {}, q.stream), h("td", {}, q.error), h("td", { class: "num" }, number(q.count)),
-      h("td", {}, h("button", { class: "quiet", type: "button", "aria-expanded": String(Boolean(records)), onclick: toggle }, records ? "Hide records" : "Show records"))),
+      h("td", {}, me.role === "viewer" ? null : h("button", { class: "quiet", type: "button", "aria-expanded": String(Boolean(records)), onclick: toggle }, records ? "Hide records" : "Show records"))),
     records ? h("tr", {}, h("td", { colspan: 4 }, typeof records === "string" ? h("p", { class: "stop" }, records)
       : h("div", { class: "records" }, q.count > records.length ? h("p", { class: "small soft" }, `The newest ${records.length} of ${number(q.count)}.`) : null,
         records.map((r) => h("pre", { class: "data" }, JSON.stringify(r.data, null, 1)))))) : null];
   });
-  return h("section", {}, h("h2", {}, "In quarantine"), h("p", { class: "soft" }, "Records from all syncs that did not fit the schema. They were not delivered. Showing them reveals customer data."),
+  return h("section", {}, h("h2", {}, "In quarantine"), h("p", { class: "soft" }, "Records from all syncs that did not fit the schema. They were not delivered. " + (me.role === "viewer" ? "An operator or an admin can open them." : "Showing them reveals customer data, and is logged with your name.")),
     h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "Stream"), h("th", {}, "Problem"), h("th", { class: "num" }, "Records"), h("th", {}))), h("tbody", {}, rows))));
 }
 
@@ -252,14 +274,14 @@ function recent(c) {
 function decisions(c) {
   if (!c.decisions.length) return null;
   return h("section", {}, h("h2", {}, "Accepted changes"), h("div", { class: "scroll" }, h("table", {},
-    h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "Why"))),
-    h("tbody", {}, c.decisions.map((d) => h("tr", {}, h("td", { class: "when" }, when(d.at)), h("td", {}, d.field ? `${d.stream}: ${d.field}` : d.stream), h("td", {}, d.reason)))))));
+    h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "Who"), h("th", {}, "Why"))),
+    h("tbody", {}, c.decisions.map((d) => h("tr", {}, h("td", { class: "when" }, when(d.at)), h("td", {}, d.field ? `${d.stream}: ${d.field}` : d.stream), h("td", {}, d.by || "Not recorded"), h("td", {}, d.reason)))))));
 }
 
 function draw() {
   const focused = document.activeElement?.id === "reason" ? document.activeElement.selectionStart : null;
   drawList();
-  if (!detail) return;
+  if (!detail || screen !== "connections") return;
   const c = detail, bad = (c.streams || []).filter((s) => s.findings.length), fine = (c.streams || []).filter((s) => !s.findings.length);
   $("main").replaceChildren(...[
     h("header", { class: "finding" }, h("p", { class: "state " + STATES[c.state][1] }, STATES[c.state][0]), h("h1", { id: "title", tabindex: -1 }, c.title), h("p", {}, sentence(c))),
@@ -279,7 +301,7 @@ function message(title, text) {
 }
 
 async function choose(id) {
-  selected = id; form = null; detail = null; shown = "";
+  selected = id; form = null; detail = null; shown = ""; screen = "connections";
   remember(id);
   await refresh();
 }
@@ -288,11 +310,13 @@ function remember(id) { window.history.replaceState(null, "", "#connection=" + e
 async function refresh() {
   const wanted = selected;
   try {
-    list = (await api("")).sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || a.title.localeCompare(b.title));
+    list = (await api("connections")).sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || a.title.localeCompare(b.title));
     if (!list.length) { drawList(); return message("No connections yet", "This page fills in after the first sync through the gate."); }
     if (!list.some((c) => c.id === selected)) selected = list[0].id;
     const current = list.find((c) => c.id === selected);
     const fresh = current.state === "unreadable" ? null : await api(at(selected));
+    if (!me) { list = []; return; }
+    if (screen !== "connections") return drawList();
     if (wanted !== null && wanted !== selected && list.some((c) => c.id === wanted)) return;
     if (!fresh) { drawList(); return message(current.title, current.error); }
     if (fresh.id !== selected) return;
@@ -300,17 +324,149 @@ async function refresh() {
     if (now === shown || form?.busy) return;
     shown = now; detail = fresh; draw();
   } catch (e) {
-    message("Cannot show the connections", e.message);
+    if (me && screen === "connections" && !(e instanceof SignedOut)) message("Cannot show the connections", e.message);
   }
 }
 
-const hash = new URLSearchParams(location.hash.slice(1));
-if (hash.get("key")) sessionStorage.setItem("key", hash.get("key"));
-key = sessionStorage.getItem("key") || "";
+// Signing in, and links that set a password
+
+function forget() { sessionStorage.removeItem("session"); me = null; list = []; detail = null; form = null; open = {}; shown = ""; screen = "connections"; }
+
+function field(id, label, props) {
+  return h("div", { class: "field" }, h("label", { for: id }, label), h("input", { id, name: id, required: true, ...props }));
+}
+const PASSWORD = { type: "password", autocomplete: "new-password", minlength: 12, maxlength: 200, "aria-describedby": "rule" };
+const rule = () => h("p", { id: "rule", class: "small soft" }, "At least 12 characters.");
+
+// A form that keeps what was typed, and shows what went wrong under it.
+function entry(fields, button, send) {
+  const problem = h("p", { class: "stop", role: "alert" }), submit = h("button", { class: "action" }, button);
+  return h("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true; problem.textContent = "";
+    try { await send(Object.fromEntries(new FormData(event.target))); }
+    catch (e) { if (!(e instanceof SignedOut)) problem.textContent = e.message; }
+    submit.disabled = false;
+  } }, fields, problem, h("div", { class: "buttons" }, submit));
+}
+
+function alone(...children) {
+  document.querySelector(".app").classList.add("alone");
+  $("main").replaceChildren(h("p", { class: "brand" }, "Pipeline Gate"), ...children);
+  $("main").querySelector("input:not([readonly])")?.focus();
+}
+
+function signIn(note) {
+  alone(h("h1", {}, "Sign in"), ...(note ? [h("p", {}, note)] : []),
+    entry([field("name", "Name", { autocomplete: "username" }), field("password", "Password", { type: "password", autocomplete: "current-password" })],
+      "Sign in", async (v) => enter(await api("sign-in", v))),
+    h("p", { class: "small soft" }, "Forgot your password? Ask an admin for a new link."));
+}
+
+async function useLink(link) {
+  try {
+    const { name, role } = await api("link", { link });
+    alone(h("h1", {}, name ? `Welcome, ${name}` : "Create the first account"),
+      h("p", {}, name ? `Choose a password. Your role is ${role}.` : "It is an admin account. With it you add everybody else."),
+      entry([field("name", "Name", name ? { value: name, readonly: true, autocomplete: "username" } : { maxlength: 64, autocomplete: "username" }),
+        field("password", "Password", PASSWORD), rule()],
+      name ? "Set password" : "Create account", async (v) => enter(await api("link/use", { ...v, link }))));
+  } catch (e) {
+    alone(h("h1", {}, "This link does not work"), h("p", {}, e.message), h("div", { class: "buttons" }, h("button", { class: "action", type: "button", onclick: () => signIn("") }, "Sign in")));
+  }
+}
+
+async function enter(who) {
+  if (who.session) { session = who.session; sessionStorage.setItem("session", session); }
+  me = { name: who.name, role: who.role };
+  document.querySelector(".app").classList.remove("alone");
+  $("main").replaceChildren();
+  drawAccount();
+  await refresh();
+}
+
+function drawAccount() {
+  const go = (label, action) => h("button", { class: "link", type: "button", onclick: action }, label);
+  $("account").replaceChildren(h("p", {}, h("b", {}, me.name), h("br"), h("span", { class: "small soft" }, me.role)), ...[
+    me.role === "admin" ? go("People", showPeople) : null,
+    go("Change password", showPassword),
+    go("Sign out", async () => { try { await api("sign-out", {}); } catch { /* The session is dropped here in any case. */ } forget(); session = ""; signIn(""); }),
+  ].filter(Boolean));
+}
+
+function show(name, ...children) {
+  screen = name; form = null; shown = "";
+  drawList();
+  $("main").replaceChildren(...children.filter(Boolean));
+}
+
+function showPassword() {
+  show("password", h("h1", {}, "Change password"),
+    entry([field("old", "Current password", { type: "password", autocomplete: "current-password" }), field("new", "New password", PASSWORD), rule()],
+      "Change password", async (v) => {
+        const who = await api("password", v);
+        session = who.session; sessionStorage.setItem("session", session);
+        show("password", h("h1", {}, "Password changed"), h("p", {}, "You have been signed out everywhere else."));
+      }));
+}
+
+// People, for admins
+
+async function showPeople() {
+  try { drawPeople(await api("people")); }
+  catch (e) { if (!(e instanceof SignedOut)) { screen = "people"; message("Cannot show the people", e.message); } }
+}
+
+const roleSelect = (props, role) => h("select", props, Object.keys(ROLES).map((r) => h("option", { value: r, selected: r === role }, r)));
+
+function linkPanel(name, token) {
+  const link = `${location.origin}/#link=${token}`;
+  const copy = h("button", { class: "action", type: "button", onclick: async () => { await navigator.clipboard.writeText(link); copy.textContent = "Copied"; } }, "Copy link");
+  return h("div", { class: "panel", id: "link", tabindex: -1 }, h("div", { class: "finding" }, h("h2", {}, `Send this link to ${name}`),
+    h("p", {}, "They choose their own password with it. It works once, within 7 days, and is not shown again."), h("p", { class: "data" }, h("code", {}, link)), h("div", { class: "buttons" }, copy)));
+}
+
+function drawPeople(state, linkFor, asking) {
+  const problem = h("p", { class: "stop", role: "alert" });
+  const act = async (name, action, body = {}) => {
+    try {
+      const next = await api(`people/${encodeURIComponent(name)}/${action}`, body);
+      if (name === me.name && action !== "link") return enter(await api("me"));
+      drawPeople(next, next.link && name);
+    } catch (e) { if (!(e instanceof SignedOut)) { drawPeople(state); $("problem").textContent = e.message; } }
+  };
+  problem.id = "problem";
+  const status = (p) => p.active ? (p.link_expires > Date.now() ? "Active, new link sent" : "Active") : p.link_expires > Date.now() ? "Invited" : "Link expired";
+  show("people", h("h1", {}, "People"),
+    linkFor && linkPanel(linkFor, state.link),
+    h("section", {}, problem, h("div", { class: "scroll" }, h("table", { class: "people" }, h("thead", {}, h("tr", {}, ["Name", "Role", "Status", ""].map((t) => h("th", {}, t)))),
+      h("tbody", {}, state.people.map((p) => h("tr", {}, h("td", {}, p.name),
+        h("td", {}, roleSelect({ "aria-label": `Role of ${p.name}`, onchange: (e) => act(p.name, "role", { role: e.target.value }) }, p.role)),
+        h("td", {}, status(p)),
+        h("td", { class: "when" }, asking === p.name
+          ? [h("button", { class: "action", type: "button", id: "sure", onclick: () => act(p.name, "remove") }, `Remove ${p.name}`), " ", h("button", { class: "quiet", type: "button", onclick: () => drawPeople(state) }, "Cancel")]
+          : [h("button", { class: "quiet", type: "button", onclick: () => act(p.name, "link") }, "New link"), h("button", { class: "quiet", type: "button", onclick: () => { drawPeople(state, null, p.name); $("sure").focus(); } }, "Remove")]))))))),
+    h("section", {}, h("h2", {}, "Add a person"), (() => {
+      const add = entry([field("name", "Name or email address", { maxlength: 64, autocomplete: "off" }), h("div", { class: "field" }, h("label", { for: "role" }, "Role"), roleSelect({ id: "role", name: "role" }, "viewer"))],
+        "Add person", async (v) => { const next = await api("people", v); drawPeople(next, v.name.trim()); });
+      add.classList.add("new");
+      return add;
+    })(), h("dl", { class: "small" }, Object.entries(ROLES).map(([r, text]) => h("div", {}, h("dt", {}, r), h("dd", { class: "soft" }, text))))),
+    h("section", {}, h("h2", {}, "Activity"), state.log_problem ? h("p", { class: "stop state" }, `The log has been changed by hand: ${state.log_problem}.`) : null,
+      h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, ["When", "Who", "What"].map((t) => h("th", {}, t)))),
+        h("tbody", {}, state.activity.map((a) => h("tr", {}, h("td", { class: "when" }, when(a.at)), h("td", {}, a.by), h("td", {}, a.action))))))));
+  if (linkFor) $("link").focus();
+}
+
+const hash = new URLSearchParams(location.hash.slice(1)), link = hash.get("link");
+session = sessionStorage.getItem("session") || "";
 selected = hash.get("connection");
 window.history.replaceState(null, "", selected ? "#connection=" + encodeURIComponent(selected) : location.pathname);
-refresh();
-setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+if (link) useLink(link);
+else if (session) api("me").then(enter).catch((e) => { if (!(e instanceof SignedOut)) alone(h("h1", {}, "Cannot open the console"), h("p", {}, e.message)); });
+else signIn("");
+setInterval(() => { if (!document.hidden && me && screen === "connections") refresh(); }, 15000);
 </script>
 </body>
 </html>

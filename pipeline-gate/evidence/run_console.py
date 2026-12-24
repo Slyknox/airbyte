@@ -1,4 +1,4 @@
-"""Checks that the console inside a gated image can show a blocked sync and resolve it.
+"""Checks that a person can sign in to the console inside a gated image, see a blocked sync and resolve it.
 
 python evidence/run_console.py --gated airbyte/destination-postgres:3.0.24-gated
 
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -64,7 +65,7 @@ def main() -> int:
             link = None
             for _ in range(60):
                 logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True)
-                link = re.search(r"(http://127\.0\.0\.1:\d+)/#key=(\S+)", logs.stdout + logs.stderr)
+                link = re.search(r"(http://127\.0\.0\.1:\d+)/#link=(\S+)", logs.stdout + logs.stderr)
                 if link:
                     break
                 time.sleep(0.5)
@@ -72,15 +73,31 @@ def main() -> int:
                 check("the console starts", False)
                 return 1
 
+            session = ""
+
             def call(path: str, body: object = None) -> bytes:
                 data = None if body is None else json.dumps(body).encode()
-                request = urllib.request.Request(link[1] + path, data, {"X-Console-Key": link[2]})
+                headers = {"X-Console-Session": session, "Content-Type": "application/json"}
+                request = urllib.request.Request(link[1] + path, data, headers)
                 return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=20).read()
 
             check("the page is in the package", b"<title>Pipeline Gate</title>" in call("/"))
+            try:
+                call("/api/connections")
+                check("nothing is shown without signing in", False)
+            except urllib.error.HTTPError as e:
+                check("nothing is shown without signing in", e.code == 401)
+            first = {"link": link[2], "name": "Ana", "password": "correct horse battery"}
+            call("/api/link/use", first)
+            session = json.loads(call("/api/sign-in", {"name": "Ana", "password": first["password"]}))["session"]
+            check("the first admin can create an account and sign in", bool(session))
             check("the console shows the block", json.loads(call("/api/connections"))[0]["state"] == "blocked")
             body = {"stream": "users", "field": "email", "reason": "evidence"}
-            check("the change can be accepted", json.loads(call("/api/connections/orders/accept", body))["state"] == "accepted")
+            view = json.loads(call("/api/connections/orders/accept", body))
+            check(
+                "the change can be accepted, and the log names the person",
+                (view["state"], view["decisions"][0]["by"]) == ("accepted", "Ana"),
+            )
             check("the next sync passes", gate(None) == 0)
             check("the console shows that it passed", json.loads(call("/api/connections"))[0]["state"] == "passed")
         finally:

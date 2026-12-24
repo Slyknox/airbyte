@@ -137,7 +137,8 @@ intended, you can accept it there with a reason, and the next sync passes.
 pipeline-gate console --state-root ./gate
 ```
 
-It prints a link to open. `--state-root` is the directory that holds the state directories of your connections.
+The first time, it prints a link that creates the first admin account. `--state-root` is the directory that holds the state directories
+of your connections.
 
 Inside Airbyte, every gated image already contains it. Set your image in `deploy/console.yaml`, then:
 
@@ -155,11 +156,39 @@ kubectl -n airbyte port-forward deploy/pipeline-gate-console 8700:8700
 
 The second command prints the link, which works while the third one is running.
 
-- There are no user accounts yet. The console therefore listens only on its own machine, or inside its pod, and needs the key in the link.
-  The key is new at every start. Anyone who has the link and can reach the machine can accept changes and read quarantined records.
+### Give the team access
+
+An admin adds people on the People page and sends each of them a link. With it they choose their own password. A link works once, within
+7 days. A forgotten password is replaced with a new link.
+
+| Role | May do |
+| --- | --- |
+| Viewer | See connections, and why syncs were blocked |
+| Operator | Also accept changes and open quarantined records |
+| Admin | Also manage people, and see who did what |
+
+By default the console listens only on its own machine, or inside its pod. To give the team a web address, put an HTTPS proxy in front of it
+and start it with `--url https://gate.example.com`. It then answers on all network interfaces, but only under that name. In Kubernetes,
+uncomment `--url` in `deploy/console.yaml` and also apply `deploy/console-https.yaml`. The part between the proxy and the console is not
+encrypted, so keep it on a network you trust.
+
+If no admin can sign in, whoever has access to the state directory can make a new link:
+
+```bash
+kubectl -n airbyte exec deploy/pipeline-gate-console -- /opt/pipeline-gate/pipeline-gate console-link \
+  --state-root /local/pipeline-gate --name Ana --role admin
+```
+
+Add `--url` here too if the console has a web address.
+
+- Removing a person or changing their role takes effect at once. A sign-in lasts 12 hours, or until the console restarts.
+- After 10 wrong passwords, a name is locked for 15 minutes. Passwords have at least 12 characters and are stored as scrypt hashes.
+- Accounts are kept in `.console` in the state root. Anyone who can write to that volume can change them, and the gate's own state too.
+- There is no single sign-on, no two-factor sign-in, and no way to limit a person to some of the connections.
 - Only an emptied field and an unusually low number of records can be accepted. The other blocks mean that data was lost or damaged.
 - Accepting a field makes the gate relearn that field. Accepting a low number of records makes it relearn the whole stream.
-- The log keeps the reason for each decision, but not who made it.
+- The log keeps the reason for each decision and who made it. The activity log keeps sign-ins, changes to accounts, and who opened quarantined
+  records.
 - Give connections readable names with `names` in `alerts.json`.
 
 ## What it checks
@@ -206,6 +235,7 @@ Settings: `max_invalid_rate`, `min_records`, `max_fill_drop`, `on_unknown_field`
 | `reconcile --counts counts.json` | Compare delivered records with rows that landed, to catch loss inside the destination |
 | `accept --stream S --field F --reason R` | Record that a flagged change is legitimate, and relearn |
 | `console --state-root D` | Show all connections in a web page |
+| `console-link --state-root D --name N` | Print a link with which a person sets a password for the console |
 | `verify` | Check that no receipt has been edited or removed from the middle of the log |
 
 Receipts never contain record values. `quarantine.jsonl` contains whole records, so protect it like the source data.
@@ -268,10 +298,18 @@ An upgrade from Airbyte 2.5.0 to 2.6.1 was tested by hand, with a registry stand
 After that upgrade no sync started, with or without the gate: Airbyte had moved its worker to a new group named `AUTO` and left the
 workspace in the old one. Setting the workspace's `dataplaneGroupId` to the `AUTO` group fixed it.
 
-`evidence/run_console.py` checks the console in each of the eleven images: a sync with an emptied `email` is blocked, the console shows
-it, the change is accepted, and the next sync passes. The same was done by hand in a browser inside Airbyte 2.6.1 with Postgres, through
-the port-forward above. After the change was accepted, Airbyte's next sync landed all 2,000 records. Nobody outside the project has used
-the console yet.
+`evidence/run_console.py` checks the console in each of the eleven images: nothing is shown without signing in, the first admin creates an
+account, a sync with an emptied `email` is blocked, the admin accepts the change, and the next sync passes.
+
+These were done with a browser inside Airbyte 2.6.1 with Postgres:
+
+| Situation | Result |
+| --- | --- |
+| Emptied `email` blocked, then accepted through the port-forward (before accounts were added) | Next sync landed all 2,000 records |
+| Admin invites an operator over HTTPS, through Traefik 3.3 with `deploy/console-https.yaml` | Operator signs in with the link |
+| Source returns no users, blocked, then accepted by the operator | Log names the operator, next sync passes |
+
+Nobody outside the project has used the console yet, and no outside security review has been done.
 
 `evidence/bench.py` measures about 76,000 records per second (34 MB/s) on one core with 20-field records.
 

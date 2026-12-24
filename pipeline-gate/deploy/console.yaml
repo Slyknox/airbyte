@@ -2,9 +2,10 @@
 #
 #   kubectl -n airbyte apply -f console.yaml
 #   kubectl -n airbyte port-forward deploy/pipeline-gate-console 8700:8700
-#   kubectl -n airbyte logs deploy/pipeline-gate-console      # prints the link to open
+#   kubectl -n airbyte logs deploy/pipeline-gate-console      # prints a link that creates the first admin account
 #
-# It has no Service on purpose: it listens only inside its pod, so only people who may port-forward in this namespace can reach it.
+# It listens only inside its pod, so only people who may port-forward in this namespace can reach it. To give it an https address
+# for the whole team, uncomment the --url line below and apply console-https.yaml too.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,7 +23,11 @@ spec:
       containers:
         - name: console
           image: airbyte/destination-postgres:3.0.24-gated
-          command: [/opt/pipeline-gate/pipeline-gate, console, --state-root, /local/pipeline-gate]
+          command:
+            - /opt/pipeline-gate/pipeline-gate
+            - console
+            - --state-root=/local/pipeline-gate
+            # - --url=https://gate.example.com
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 512Mi}}
           volumeMounts: [{name: local, mountPath: /local}]

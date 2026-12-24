@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from pipeline_gate import alerts, connector, console
+from pipeline_gate.accounts import ROLES, AccountError, Accounts
 from pipeline_gate.contract import ContractError, compile_contract
 from pipeline_gate.gate import now
 from pipeline_gate.runner import BLOCKED, OK, USAGE, deliver, exit_code, load_json, run_env, run_gate, summary
@@ -67,12 +68,23 @@ def cmd_test_alerts(args: argparse.Namespace) -> int:
 
 
 def cmd_console(args: argparse.Namespace) -> int:
-    server = console.serve(Path(args.state_root), args.port)
-    log(f"open {server.link}")
+    server = console.serve(Path(args.state_root), args.port, args.url)
+    log(f"the console is at {server.address}")
+    if server.accounts.needs_setup():
+        log(f"create the first admin account at {server.address}/#link={server.accounts.setup_token}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         server.server_close()
+    return OK
+
+
+def cmd_console_link(args: argparse.Namespace) -> int:
+    root = Path(args.state_root)
+    if not root.is_dir():
+        raise StoreError(f"{root} is not a directory")
+    token = Accounts(root).link(args.name, args.role, "command line")
+    print(f"{console.address(args.url, args.port)}/#link={token}")
     return OK
 
 
@@ -128,7 +140,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 def cmd_accept(args: argparse.Namespace) -> int:
     store = Store(Path(args.state_dir))
     with store.lock():
-        store.accept(args.stream, args.field, args.reason, now())
+        store.accept(args.stream, args.field, args.reason, now(), "command line")
     log(f"baseline reset for {args.stream}" + (f".{args.field}" if args.field else ""))
     return OK
 
@@ -188,6 +200,14 @@ def parser() -> argparse.ArgumentParser:
     c.set_defaults(fn=cmd_console)
     c.add_argument("--state-root", required=True, help="directory that holds the state directories of all connections")
     c.add_argument("--port", type=int, default=8700)
+    c.add_argument("--url", help="https address at which a proxy serves the console, to open it to other machines")
+    k = sub.add_parser("console-link", help="print a link with which a person sets a password for the console")
+    k.set_defaults(fn=cmd_console_link)
+    k.add_argument("--state-root", required=True)
+    k.add_argument("--name", required=True, help="an existing person, or a new one")
+    k.add_argument("--role", choices=ROLES, help="viewer for a new person, unchanged for an existing one")
+    k.add_argument("--port", type=int, default=8700)
+    k.add_argument("--url")
     t = sub.add_parser("test-alerts", help="send a test message to every channel in an alerts file")
     t.set_defaults(fn=cmd_test_alerts)
     t.add_argument("--alerts", required=True)
@@ -202,6 +222,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser().parse_args(argv)
     try:
         return args.fn(args)
-    except (ContractError, StoreError) as e:
+    except (ContractError, StoreError, AccountError) as e:
         log(f"error: {e}")
         return USAGE

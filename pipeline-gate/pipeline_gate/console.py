@@ -1,12 +1,11 @@
 """A web page that shows what the gate decided and why, and lets a person accept an intended change.
 
-There are no user accounts, so it listens only on this machine and asks for a key that is new at every start. The key travels in a
-header, never in a cookie, so another website open in the same browser cannot use it.
+People sign in with their own account. It listens only on this machine, unless it is told the https address of a proxy in front of it.
+The session travels in a header, never in a cookie, so another website open in the same browser cannot use it.
 """
 
 from __future__ import annotations
 
-import hmac
 import json
 import secrets
 from collections import Counter
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from pipeline_gate.accounts import ROLES, AccountError, Accounts, NotSignedIn
 from pipeline_gate.alerts import ACCEPTABLE, classify
 from pipeline_gate.gate import now
 from pipeline_gate.store import Store, StoreError
@@ -23,6 +23,7 @@ from pipeline_gate.store import Store, StoreError
 PAGE = Path(__file__).with_name("console.html")
 RUNS_SHOWN = 30
 RECORDS_SHOWN = 20
+ACTIVITY_SHOWN = 100
 MAX_BODY = 10_000
 TOTALS = ("received", "delivered", "quarantined", "withheld")
 
@@ -92,7 +93,7 @@ class Console:
 
     def names(self) -> list[str]:
         try:
-            return sorted(d.name for d in self.root.iterdir() if (d / "receipts.jsonl").is_file())
+            return sorted(d.name for d in self.root.iterdir() if d.name[0] != "." and (d / "receipts.jsonl").is_file())
         except OSError as e:
             raise Problem(500, f"Cannot read {self.root}: {e.strerror}") from None
 
@@ -118,9 +119,9 @@ class Console:
         runs = [r for r in receipts if r["kind"] == "run"]
         view["directory"] = str(store.directory.absolute())
         view["log_problem"] = store.verify_receipts()
-        view["decisions"] = [{k: r[k] for k in ("at", "stream", "field", "reason")} for r in reversed(receipts) if r["kind"] == "accept"][
-            :RUNS_SHOWN
-        ]
+        view["decisions"] = [
+            {k: r.get(k) for k in ("at", "stream", "field", "reason", "by")} for r in reversed(receipts) if r["kind"] == "accept"
+        ][:RUNS_SHOWN]
         view["runs"] = [
             {"at": r["started_at"], "result": result(r), "source_error": r["source_error"], **totals(r)}
             for r in reversed(runs[-RUNS_SHOWN:])
@@ -149,9 +150,7 @@ class Console:
                 newest = [*newest[-RECORDS_SHOWN + 1 :], entry]
         return [{"at": e["at"], "data": json.loads(e["message"])["record"].get("data")} for e in reversed(newest)]
 
-    def accept(self, name: str, body: Any) -> None:
-        if not isinstance(body, dict):
-            raise Problem(400, "Expected a JSON object.")
+    def accept(self, name: str, body: dict[str, Any], by: str) -> None:
         stream, field, reason = body.get("stream"), body.get("field"), body.get("reason")
         if not isinstance(stream, str) or not isinstance(reason, str) or not (field is None or isinstance(field, str)):
             raise Problem(400, "Expected stream, field and reason.")
@@ -165,7 +164,7 @@ class Console:
                 open_now = [f for f in shown["findings"] if f["severity"] == "block" and f["acceptable"] and not f["accepted"]]
                 if not any(f.get("field") == field for f in open_now):
                     raise Problem(409, "This block is not open any more. The page now shows the latest state.")
-                store.accept(stream, field, reason.strip(), now())
+                store.accept(stream, field, reason.strip(), now(), by)
         except StoreError as e:
             busy = "already using" in str(e)
             raise Problem(409, "A sync is running. Try again when it has finished." if busy else str(e)) from None
@@ -174,6 +173,7 @@ class Console:
 class Handler(BaseHTTPRequestHandler):
     server: Server
     server_version, sys_version = "pipeline-gate", ""
+    timeout = 30
 
     def do_GET(self) -> None:
         self.answer("GET")
@@ -185,44 +185,106 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         try:
             # A foreign domain name that resolves to this machine must not reach the page.
-            if self.headers.get("Host", "").rsplit(":", 1)[0] not in ("127.0.0.1", "localhost"):
-                raise Problem(403, "Open the console through 127.0.0.1.")
+            if self.headers.get("Host", "").rsplit(":", 1)[0].lower() not in self.server.hosts:
+                raise Problem(403, f"Open the console at {self.server.address}.")
             if method == "GET" and url.path == "/":
                 nonce = secrets.token_urlsafe(16)
                 return self.send(200, "text/html; charset=utf-8", PAGE.read_text().replace("NONCE", nonce).encode(), nonce)
-            if not hmac.compare_digest(self.headers.get("X-Console-Key", "").encode(), self.server.key.encode()):
-                raise Problem(401, "The key is missing or old. Open the link that the console printed when it started.")
-            self.send(200, "application/json", json.dumps(self.route(method, url.path, parse_qs(url.query))).encode())
+            parts = [unquote(p) for p in url.path.strip("/").split("/")]
+            if parts[0] != "api":
+                raise Problem(404, "There is nothing at this address.")
+            body = self.body() if method == "POST" else {}
+            answer = self.route(method, parts[1:], parse_qs(url.query), body)
+            self.send(200, "application/json", json.dumps(answer).encode())
         except Problem as e:
-            self.send(e.status, "application/json", json.dumps({"error": str(e)}).encode())
+            self.fail(e.status, str(e))
+        except NotSignedIn as e:
+            self.fail(401, str(e))
+        except AccountError as e:
+            self.fail(400, str(e))
         except ValueError:
-            self.send(500, "application/json", b'{"error": "The quarantine cannot be read. If a sync is running, try again in a moment."}')
+            self.fail(500, "The quarantine cannot be read. If a sync is running, try again in a moment.")
         except (StoreError, OSError) as e:
-            self.send(500, "application/json", json.dumps({"error": str(e)}).encode())
+            self.fail(500, str(e))
 
-    def route(self, method: str, path: str, query: dict[str, list[str]]) -> Any:
-        console = self.server.console
-        parts = [unquote(p) for p in path.strip("/").split("/")]
-        if parts[:2] == ["api", "connections"]:
-            if method == "GET" and len(parts) == 2:
+    def route(self, method: str, parts: list[str], query: dict[str, list[str]], body: dict[str, Any]) -> Any:
+        accounts, console = self.server.accounts, self.server.console
+        token = self.headers.get("X-Console-Session", "")
+        # These three are for people who are not signed in.
+        match (method, parts):
+            case "POST", ["sign-in"]:
+                return accounts.sign_in(body.get("name"), body.get("password"))
+            case "POST", ["link"]:
+                return accounts.describe_link(body.get("link"))
+            case "POST", ["link", "use"]:
+                return accounts.redeem(body.get("link"), body.get("name"), body.get("password"))
+        me = accounts.who(token)
+        name, rank = me["name"], ROLES.index(me["role"])
+
+        def only(role: str) -> None:
+            if rank < ROLES.index(role):
+                raise Problem(403, f"Your role is {me['role']}. This needs the role {role}.")
+
+        match (method, parts):
+            case "GET", ["me"]:
+                return me
+            case "POST", ["sign-out"]:
+                return accounts.sign_out(token)
+            case "POST", ["password"]:
+                return accounts.change_password(name, body.get("old"), body.get("new"))
+            case "GET", ["connections"]:
                 return console.connections()
-            if method == "GET" and len(parts) == 3:
-                return console.connection(parts[2])
-            if method == "GET" and parts[3:] == ["records"]:
-                return console.records(parts[2], query.get("stream", [""])[0], query.get("error", [""])[0])
-            if method == "POST" and parts[3:] == ["accept"]:
-                console.accept(parts[2], self.body())
-                return console.connection(parts[2])
-        raise Problem(404, "There is nothing at this address.")
+            case "GET", ["connections", connection]:
+                return console.connection(connection)
+            case "GET", ["connections", connection, "records"]:
+                only("operator")
+                stream, error = query.get("stream", [""])[0], query.get("error", [""])[0]
+                records = console.records(connection, stream, error)
+                if records:
+                    accounts.record(name, f"opened quarantined records of {stream} in {connection}")
+                return records
+            case "POST", ["connections", connection, "accept"]:
+                only("operator")
+                console.accept(connection, body, name)
+                return console.connection(connection)
+        if parts[0] != "people":
+            raise Problem(404, "There is nothing at this address.")
+        only("admin")
+        link = None
+        match (method, parts[1:]):
+            case "GET", []:
+                pass
+            case "POST", []:
+                link = accounts.link(body.get("name"), body.get("role") or "viewer", name, new=True)
+            case "POST", [person, "link"]:
+                link = accounts.link(person, None, name, new=False)
+            case "POST", [person, "role"]:
+                accounts.set_role(person, body.get("role"), name)
+            case "POST", [person, "remove"]:
+                accounts.remove(person, name)
+            case _:
+                raise Problem(404, "There is nothing at this address.")
+        activity = [{k: r[k] for k in ("at", "by", "action")} for r in reversed(accounts.store.receipts()[-ACTIVITY_SHOWN:])]
+        return {"people": accounts.people(), "link": link, "activity": activity, "log_problem": accounts.store.verify_receipts()}
 
-    def body(self) -> Any:
+    def body(self) -> dict[str, Any]:
+        # Another website can send a form here, but it cannot send JSON without being refused by the browser first.
+        if self.headers.get("Content-Type") != "application/json":
+            raise Problem(415, "Expected JSON.")
         try:
             length = int(self.headers.get("Content-Length", ""))
             if not 0 <= length <= MAX_BODY:
                 raise Problem(413, "The request is too long.")
-            return json.loads(self.rfile.read(length))
+            body = json.loads(self.rfile.read(length))
+            json.dumps(body, ensure_ascii=False).encode()  # Refuses broken text, which could not be stored or hashed.
         except ValueError:
             raise Problem(400, "Expected JSON.") from None
+        if not isinstance(body, dict):
+            raise Problem(400, "Expected a JSON object.")
+        return body
+
+    def fail(self, status: int, text: str) -> None:
+        self.send(status, "application/json", json.dumps({"error": text}).encode())
 
     def send(self, status: int, kind: str, body: bytes, nonce: Optional[str] = None) -> None:
         policy = f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; img-src data:; " if nonce else ""
@@ -244,16 +306,28 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, root: Path, port: int) -> None:
-        super().__init__(("127.0.0.1", port), Handler)
-        self.console, self.key = Console(root), secrets.token_urlsafe(24)
-        self.link = f"http://127.0.0.1:{self.server_port}/#key={self.key}"
+    def __init__(self, root: Path, port: int, url: Optional[str]) -> None:
+        # Checked before anything listens.
+        host = urlsplit(address(url, port)).hostname
+        self.hosts = {"127.0.0.1", "localhost", host}
+        self.console, self.accounts = Console(root), Accounts(root)
+        super().__init__(("0.0.0.0" if url else "127.0.0.1", port), Handler)
+        self.address = address(url, self.server_port)
 
 
-def serve(root: Path, port: int) -> Server:
+def address(url: Optional[str], port: int) -> str:
+    if not url:
+        return f"http://127.0.0.1:{port}"
+    parts = urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.path.strip("/") or parts.query or parts.fragment or parts.username:
+        raise StoreError("--url must look like https://gate.example.com, because passwords must not travel unencrypted")
+    return f"https://{parts.netloc}"
+
+
+def serve(root: Path, port: int, url: Optional[str] = None) -> Server:
     if not root.is_dir():
         raise StoreError(f"{root} is not a directory")
     try:
-        return Server(root, port)
+        return Server(root, port, url)
     except OSError as e:
         raise StoreError(f"cannot listen on port {port}: {e.strerror}") from None

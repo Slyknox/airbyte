@@ -1,0 +1,27 @@
+# Gives the console an https address. Use the same host name here and in the --url line of console.yaml.
+#
+# The ingress controller has to answer https with a certificate for that name. Here it is read from the secret pipeline-gate-tls:
+#
+#   kubectl -n airbyte create secret tls pipeline-gate-tls --cert=cert.pem --key=key.pem
+apiVersion: v1
+kind: Service
+metadata:
+  name: pipeline-gate-console
+spec:
+  selector: {app: pipeline-gate-console}
+  ports: [{port: 80, targetPort: 8700}]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pipeline-gate-console
+spec:
+  # ingressClassName: nginx   # Only if your cluster has no default.
+  tls: [{hosts: [gate.example.com], secretName: pipeline-gate-tls}]
+  rules:
+    - host: gate.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: pipeline-gate-console, port: {number: 80}}}
