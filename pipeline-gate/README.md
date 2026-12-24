@@ -63,6 +63,17 @@ curl -s "$AIRBYTE/scoped_configuration/create" -H 'Content-Type: application/jso
 If login is on, add an `Authorization: Bearer` header to both calls. A pinned destination gets no connector updates: to update, build a
 gated image from the newer version, then repeat steps 1 to 4 after deleting the old pin.
 
+To remove the gate, delete the pin, then change the version in Airbyte's settings back to the plain tag. The next sync runs without it.
+History and quarantine stay on the volume, so the gate continues where it left off if you put it back.
+
+```bash
+for ID in $(curl -s "$AIRBYTE/scoped_configuration/list" -H 'Content-Type: application/json' -d '{"config_key": "connector_version"}' \
+  | jq -r --arg d "$DESTINATION" --arg w "$WORKSPACE" \
+    '.scopedConfigurations[] | select(.resource_id == $d and .scope_id == $w and .description == "Pipeline Gate") | .id'); do
+  curl -s "$AIRBYTE/scoped_configuration/delete" -H 'Content-Type: application/json' -d "{\"scopedConfigurationId\": \"$ID\"}"
+done
+```
+
 Without the pin, Airbyte's updater removes the gate without a warning if it runs before the first destination of that kind exists.
 
 **Do not add the image as a custom destination.** Airbyte sends custom destinations neither generation IDs nor the message that a
@@ -353,6 +364,7 @@ These were done with a browser inside Airbyte 2.6.1 with Postgres:
 | Source returns no users, blocked, then accepted by the operator | Log names the operator, next sync passes |
 | Key created with the commands above while 40 unencrypted records were in quarantine | All 40 encrypted |
 | 1% of records mistyped | 1,980 rows land, 20 encrypted; an operator opens them in the console |
+| Gate removed with the commands above, then put back | Next sync runs the plain image; once back, a renamed `email` is blocked from earlier history |
 | Public key removed | Next sync fails with a message that names the missing file, earlier rows intact; passes once it is restored |
 
 Nobody outside the project has used the console yet, and no outside security review has been done.
