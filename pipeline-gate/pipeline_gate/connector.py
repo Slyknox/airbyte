@@ -17,8 +17,9 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from pipeline_gate import alerts
 from pipeline_gate.contract import ContractError, sync_mode
-from pipeline_gate.runner import BLOCKED, USAGE, deliver, load_json, option, run_env, summary
+from pipeline_gate.runner import BLOCKED, OK, USAGE, deliver, load_json, option, run_env, summary
 from pipeline_gate.store import Store, StoreError
 
 
@@ -91,6 +92,20 @@ def blocked_message(receipt: dict[str, Any]) -> tuple[str, str]:
     return text, "transient_error" if causes and causes <= RETRYABLE else "config_error"
 
 
+def send_alerts(environ: dict[str, str], root: Path, store: Optional[Store], receipt: dict[str, Any], name: str, retrying: bool) -> None:
+    path = Path(environ.get("PIPELINE_GATE_ALERTS", root / "alerts.json"))
+    try:
+        if not path.exists() and "PIPELINE_GATE_ALERTS" not in environ:
+            return
+        settings = alerts.load(path)
+        facts = {"Airbyte job": "WORKER_JOB_ID", "Destination": "WORKER_CONNECTOR_IMAGE"}
+        context = [f"{label}: {environ[variable]}" for label, variable in facts.items() if environ.get(variable)]
+        for problem in alerts.notify(settings, store, receipt, settings["names"].get(name, name), context, retrying):
+            emit_log("WARN", problem)
+    except (ContractError, OSError) as e:
+        emit_log("WARN", f"no alerts were sent: {e}")
+
+
 def write(command: list[str], environ: dict[str, str]) -> int:
     if environ.get("DATA_CHANNEL_MEDIUM", "STDIO").upper() == "SOCKET":
         # Records would go from source to destination over sockets, past the gate.
@@ -120,8 +135,14 @@ def write(command: list[str], environ: dict[str, str]) -> int:
             code, receipt = deliver(command, store, contract, hold=hold, durable=durable, log=lines.append)
         for text in [*lines, *summary(receipt)]:
             emit_log("INFO", text)
-    if code == BLOCKED:
-        emit_error(*blocked_message(receipt))
+        retrying = False
+        if code == BLOCKED:
+            text, failure = blocked_message(receipt)
+            emit_error(text, failure)
+            retrying = failure == "transient_error"
+        # Airbyte has the result by now, so a slow or broken alert cannot hide it.
+        if code in (OK, BLOCKED):
+            send_alerts(environ, root, store if durable else None, receipt, directory.name if durable else "a sync", retrying)
     return code
 
 

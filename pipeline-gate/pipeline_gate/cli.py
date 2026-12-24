@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from pipeline_gate import connector
+from pipeline_gate import alerts, connector
 from pipeline_gate.contract import ContractError, compile_contract
 from pipeline_gate.gate import now
 from pipeline_gate.runner import BLOCKED, OK, USAGE, deliver, exit_code, load_json, run_env, run_gate, summary
@@ -43,8 +43,27 @@ def cmd_wrap(args: argparse.Namespace) -> int:
     store = Store(Path(args.state_dir))
     with store.lock():
         code, receipt = deliver(command, store, args.contract, hold=args.hold_run, log=log, learn=not args.no_learn)
-    _report(receipt)
+        _report(receipt)
+        if args.alerts and code in (OK, BLOCKED):
+            try:
+                settings = alerts.load(Path(args.alerts))
+                name = store.directory.absolute().name
+                for problem in alerts.notify(settings, store, receipt, settings["names"].get(name, name), []):
+                    log(f"warning: {problem}")
+            except (ContractError, OSError) as e:
+                log(f"warning: no alerts were sent: {e}")
     return code
+
+
+def cmd_test_alerts(args: argparse.Namespace) -> int:
+    settings = alerts.load(Path(args.alerts))
+    failed = False
+    for channel in alerts.CHANNELS:
+        if channel in settings:
+            problem = alerts.deliver(settings, channel, "Test message", "Pipeline Gate can reach you here.")
+            log(f"{channel}: {problem or 'sent'}")
+            failed = failed or problem is not None
+    return BLOCKED if failed else OK
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
@@ -155,6 +174,7 @@ def parser() -> argparse.ArgumentParser:
     for s in (f, w):
         s.add_argument("--no-learn", action="store_true", help="do not add this run to the baseline (use for backfills)")
     w.add_argument("--hold-run", action="store_true", help="do not start the destination until the whole sync has passed")
+    w.add_argument("--alerts", help="JSON file that says where to send alerts")
     w.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND")
     r.add_argument("--commit", action="store_true", help="remove the printed records from quarantine")
     c = add("reconcile", cmd_reconcile, "compare the last run with destination row counts")
@@ -165,6 +185,9 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--reason", required=True)
     add("verify", cmd_verify, "check the receipt chain for alteration")
     add("report", cmd_report, "summarise all runs as JSON")
+    t = sub.add_parser("test-alerts", help="send a test message to every channel in an alerts file")
+    t.set_defaults(fn=cmd_test_alerts)
+    t.add_argument("--alerts", required=True)
     return p
 
 

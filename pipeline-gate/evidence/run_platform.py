@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import posixpath
 import shlex
 import subprocess
 import sys
@@ -25,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any
 
 from run_e2e import CASES, USERS
@@ -41,6 +43,32 @@ kind: Service
 metadata: {name: NAME}
 spec: {selector: {app: NAME}, ports: [{port: 5432}]}
 """
+
+# Shares the volume with the connectors, so it can leave the alert settings where the gate looks for them.
+RECEIVER = """
+apiVersion: v1
+kind: Pod
+metadata: {name: NAME-alerts, labels: {app: NAME-alerts}}
+spec:
+  securityContext: {runAsUser: 1000}
+  containers: [{name: receiver, image: "IMAGE", imagePullPolicy: IfNotPresent, command: [python, -c, CODE],
+                volumeMounts: [{name: local, mountPath: /local}]}]
+  volumes: [{name: local, persistentVolumeClaim: {claimName: airbyte-local-pvc}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: NAME-alerts}
+spec: {selector: {app: NAME-alerts}, ports: [{name: slack, port: 8080}, {name: mail, port: 2500}]}
+"""
+SETTINGS = "/local/pipeline-gate/alerts.json"
+# What people should hear after each fault. Airbyte reports none of these as a problem with the data.
+ALERTS = {
+    "no fault": None,
+    "email renamed upstream": "Sync blocked",
+    "source returns no users": "Sync blocked",
+    "300 records lost in transit": None,  # Airbyte's retry puts it right, so nobody has to act.
+    "1% of records mistyped": "some records quarantined",
+}
 
 
 class Airbyte:
@@ -69,6 +97,23 @@ def main() -> int:
 
     subprocess.run([*kubectl, "apply", "-f", "-"], input=POSTGRES.replace("NAME", name), text=True, check=True, capture_output=True)
     subprocess.run([*kubectl, "wait", "--for=condition=Ready", f"pod/{name}", "--timeout=90s"], check=True, capture_output=True)
+
+    code = json.dumps((Path(__file__).parent / "receiver.py").read_text())
+    receiver = RECEIVER.replace("NAME", name).replace("IMAGE", args.source).replace("CODE", code)
+    subprocess.run([*kubectl, "apply", "-f", "-"], input=receiver, text=True, check=True, capture_output=True)
+    subprocess.run([*kubectl, "wait", "--for=condition=Ready", f"pod/{name}-alerts", "--timeout=90s"], check=True, capture_output=True)
+    settings = {
+        "slack": {"webhook_url": f"http://{name}-alerts:8080/"},
+        "email": {"host": f"{name}-alerts", "port": 2500, "security": "none", "from": "gate@example.com", "to": "data@example.com"},
+    }
+    # noclobber: never replace settings that somebody uses.
+    script = f"set -C; mkdir -p {posixpath.dirname(SETTINGS)} && cat > {SETTINGS}"
+    in_receiver = [*kubectl, "exec", "-i", f"{name}-alerts", "--"]
+    subprocess.run([*in_receiver, "sh", "-c", script], input=json.dumps(settings), text=True, check=True)
+
+    def alerts() -> list[dict[str, str]]:
+        log = subprocess.run([*kubectl, "logs", f"{name}-alerts"], capture_output=True, text=True, check=True).stdout
+        return [json.loads(line) for line in log.splitlines()[1:]]
 
     page = {"pageSize": 1, "rowOffset": 0}
     workspaces = api.call("workspaces/list_by_organization_id", organizationId=str(uuid.UUID(int=0)), pagination=page)
@@ -164,10 +209,13 @@ def main() -> int:
             for _ in range(5 if label == "gated" else 1):
                 assert (outcome := sync(label, "no fault"))["result"] == good, outcome
             for fault, *_ in CASES:
+                before = len(alerts())
                 outcomes[label][fault] = sync(label, fault)
+                outcomes[label][fault]["alerts"] = alerts()[before:]
                 print(f"{label}: {fault}: {outcomes[label][fault]}", file=sys.stderr, flush=True)
     finally:
         use(args.plain)
+        subprocess.run([*in_receiver, "rm", "-f", SETTINGS], check=False)
 
     wrong = 0
     print("Job status, attempts, rows, rows with email, rows written by this job\n")
@@ -182,7 +230,17 @@ def main() -> int:
             expected = plain == ("succeeded", 1, plain_rows, plain_emails, plain_rows) and gated == (blocked if gate_code else passed)
         wrong += not expected
         print(f"| {fault} | {', '.join(map(str, plain))} | {', '.join(map(str, gated))} | {'yes' if expected else 'NO'} |")
-    subprocess.run([*kubectl, "delete", "pod,service", name], check=False, capture_output=True)
+    print("\nAlerts from the gated side, in Slack and by email\n\n| Fault | Alert | As expected |\n| --- | --- | --- |")
+    for fault, title in ALERTS.items():
+        sent = outcomes["gated"][fault]["alerts"]
+        expected = [title] if title else []
+        good = not outcomes["plain"][fault]["alerts"] and all(
+            len(texts) == len(expected) and all(e in t for e, t in zip(expected, texts, strict=True))
+            for texts in ([a["text"] for a in sent if a["kind"] == kind] for kind in ("slack", "mail"))
+        )
+        wrong += not good
+        print(f"| {fault} | {'; '.join(expected) or 'none'} | {'yes' if good else f'NO: {sent}'} |")
+    subprocess.run([*kubectl, "delete", "pod,service", name, f"{name}-alerts", "--now"], check=False, capture_output=True)
     return 1 if wrong else 0
 
 

@@ -83,9 +83,50 @@ These environment variables are all optional. Set them with `ENV` in an image bu
 | `PIPELINE_GATE_STATE_ROOT` | `/local/pipeline-gate` | Where history, quarantine and receipts are kept, one directory per connection |
 | `PIPELINE_GATE_CONTRACT` | `contract.json` in the connection's directory | Contract to apply |
 | `PIPELINE_GATE_CONNECTION` | Derived | Name of the connection's directory |
+| `PIPELINE_GATE_ALERTS` | `/local/pipeline-gate/alerts.json` | Where to send alerts |
 
 Airbyte does not tell most destinations which connection they serve. The gate therefore recognises a connection by the destination's
 settings, leaving out credentials, and its set of streams. Adding or removing a stream starts a new history.
+
+## Get alerts in Slack and by email
+
+Airbyte can tell you that a sync failed. It cannot tell you that a sync passed with records in quarantine, and self-managed Airbyte
+sends no email. To hear about both, write an `alerts.json`. Use `slack`, `email` or both:
+
+```json
+{
+  "slack": {"webhook_url": "https://hooks.slack.com/services/..."},
+  "email": {
+    "host": "smtp.example.com", "username": "gate", "password": "...",
+    "from": "gate@example.com", "to": ["data-team@example.com"]
+  },
+  "names": {"faker": "Orders to warehouse"}
+}
+```
+
+Send yourself a test message, then use the file:
+
+```bash
+pipeline-gate test-alerts --alerts alerts.json
+```
+
+On the command line, add `--alerts alerts.json` to `pipeline-gate wrap`. Inside Airbyte, put the file at
+`/local/pipeline-gate/alerts.json` on the volume from step 2. It then covers every gated connection. It must be readable by user 1000,
+and every connector that uses the volume can read it, so give it a mail account that is used for nothing else.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `on` | All four | Which alerts to send: `blocked`, `quarantined`, `warning`, `recovered` |
+| `repeat_hours` | 24 | How long to stay silent while the same problem continues |
+| `names` | Directory name | A readable name for each connection, by the name of its state directory |
+| `email.security` | `starttls` | `starttls` (port 587), `tls` (port 465) or `none` (port 25, only without a password) |
+| `email.port` | See above | Another port |
+
+- You get one message when a problem starts and one when a blocked sync passes again.
+- If records were lost on the way, Airbyte tries again by itself. You hear about it only if the second attempt is blocked too.
+- An alert never changes the result of a sync. If one cannot be sent, the log says so and the next sync tries again.
+- Messages name streams, fields and counts, never the values in your records.
+- There is no alert when the source or destination itself fails. Airbyte's own notifications cover that.
 
 ## What it checks
 
@@ -158,6 +199,9 @@ returns no checkpoint. GitHub runs all eleven on every change. The plain images 
 | ClickHouse 2.1.31, Postgres 3.0.24 | Reports an error, but only after replacing the table with 1,700 rows | Bad records loaded |
 | MySQL 1.1.2 | Exit 0, 1,700 rows | **Whole sync fails**, old table stays |
 | CSV 1.0.2, Elasticsearch 0.2.0, Local JSON 0.2.13, MongoDB 0.2.0, Redis 0.1.4, S3 1.9.11 (on MinIO), SQL Server 2.2.23, SQLite 0.2.9 | Exit 0, 1,700 rows | Bad records loaded |
+
+`evidence/run_alerts.py` checks that each of the eleven images can send to a Slack stand-in over HTTPS and to a mail server with STARTTLS
+and TLS, and that it refuses a certificate it cannot trust. The real Slack service and a real mail provider have not been tested.
 
 `evidence/run_platform.py` repeats it inside Airbyte 2.6.1 on Kubernetes, with the same two Postgres images:
 

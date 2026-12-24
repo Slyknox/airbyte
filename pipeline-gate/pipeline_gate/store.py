@@ -33,6 +33,7 @@ class Store:
         self.baseline_path = directory / "baseline.json"
         self.quarantine_path = directory / "quarantine.jsonl"
         self.receipts_path = directory / "receipts.jsonl"
+        self.alerts_path = directory / "alerts-sent.json"
 
     @contextmanager
     def lock(self) -> Iterator[None]:
@@ -56,6 +57,17 @@ class Store:
 
     def save_baseline(self, baseline: dict[str, list[dict[str, Any]]]) -> None:
         self._replace(self.baseline_path, canonical(baseline))
+
+    # Alerts already sent, so that one problem is not reported after every sync
+
+    def load_alerts(self) -> dict[str, Any]:
+        try:
+            return json.loads(self.alerts_path.read_text())
+        except (FileNotFoundError, ValueError):
+            return {}
+
+    def save_alerts(self, sent: dict[str, Any]) -> None:
+        self._replace(self.alerts_path, canonical(sent))
 
     # Quarantine
 
