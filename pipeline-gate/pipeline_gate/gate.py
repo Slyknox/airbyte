@@ -20,7 +20,7 @@ from typing import IO, Any, Iterable, Optional
 
 from pipeline_gate import signals
 from pipeline_gate.contract import Budget, StreamContract, stream_key
-from pipeline_gate.store import HISTORY_LIMIT, Store, canonical, expected_fill, volume_floor
+from pipeline_gate.store import HISTORY_LIMIT, Store, expected_fill, volume_floor
 
 
 SPOOL_BYTES = 32 * 1024 * 1024
@@ -223,6 +223,8 @@ class Gate:
             if isinstance(e, ValueError) and line.lstrip().startswith(b"{"):
                 for run in self.streams.values():
                     self._block(run, "damaged_message", "the source emitted a message that is not valid JSON")
+            if self.observe:
+                self._send(line)
             return
         if kind == "RECORD":
             self._record(line, message.get("record") or {})
@@ -238,6 +240,8 @@ class Gate:
         run = self.streams.get(key)
         if run is None:
             self.unknown_streams[key] += 1
+            if self.observe:
+                self._send(line)
             return
         run.received += 1
         if run.blocked:
@@ -298,6 +302,8 @@ class Gate:
         if (state.get("type") or state.get("state_type")) == "STREAM" and descriptor:
             run = self.streams.get(stream_key(descriptor["name"], descriptor.get("namespace")))
             if run is None:
+                if self.observe:
+                    self._send(line)
                 return
             covered = [run]
         else:
@@ -338,6 +344,8 @@ class Gate:
         descriptor = status.get("stream_descriptor") or {}
         run = self.streams.get(stream_key(descriptor.get("name", ""), descriptor.get("namespace")))
         if run is None:
+            if self.observe:
+                self._send(line)
             return
         run.status = status.get("status")
         if run.status == "COMPLETE":

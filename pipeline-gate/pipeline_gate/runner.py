@@ -45,7 +45,9 @@ def summary(receipt: dict[str, Any]) -> Iterator[str]:
         for f in s["findings"]:
             yield f"  {f['severity']}: {f['check']}: {f['detail']}"
     for key, count in receipt["unknown_streams"].items():
-        yield f"{key}: {count} records for a stream that is not in the catalog were not forwarded"
+        yield f"{key}: {count} records for a stream that is not in the catalog" + (
+            " were not forwarded" if receipt["mode"] != "observe" else ""
+        )
     if receipt["mode"] == "observe":
         yield "observe mode: everything was delivered, and nothing was held back"
     yield f"verdict {receipt['verdict']}, waiting mostly on {receipt['bottleneck']} {receipt['seconds']}"

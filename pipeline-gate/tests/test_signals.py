@@ -1,5 +1,6 @@
 """Observe mode, renames, limits, and the checks for sensitive data, changed units and repeated keys."""
 
+import io
 import json
 
 import pytest
@@ -7,6 +8,7 @@ from test_gate import SCHEMA, catalog, checks, h, kinds, rec, state, status  # n
 
 from pipeline_gate import signals
 from pipeline_gate.contract import ContractError, compile_budget, compile_contract
+from pipeline_gate.gate import Gate
 from pipeline_gate.store import StoreError
 
 
@@ -263,3 +265,11 @@ def test_a_budget_in_money(h):  # noqa: F811
 def test_a_budget_that_would_do_nothing_is_refused(budget):
     with pytest.raises(ContractError):
         compile_contract(catalog("users"), {"budget": budget})
+
+
+def test_observe_mode_also_passes_on_what_it_cannot_judge(h):  # noqa: F811
+    odd = [rec(1, "other"), state(1, "other"), status("COMPLETE", "other")]
+    lines = [json.dumps(m).encode() + b"\n" for m in odd] + [b"stray text\n", b'{"type": "RECORD", "rec\n']
+    out = io.BytesIO()
+    receipt = Gate(compile_contract(catalog("users"))[0], h.store, out, observe=True).run(lines)
+    assert out.getvalue() == b"".join(lines) and receipt["streams"]["users"]["would_block"]

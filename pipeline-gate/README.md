@@ -6,7 +6,7 @@ between an Airbyte source and destination and holds each checkpoint until the re
 **The guarantee:** a checkpoint is forwarded only after every record behind it has been forwarded or written to quarantine on
 disk. A checkpoint that fails is withheld, so the source reads that data again next time and nothing is skipped.
 
-It is original code with one dependency, PyNaCl, for encryption. It speaks the Airbyte protocol over stdin and stdout and contains no Airbyte code.
+It is original code with two dependencies: PyNaCl for encryption and PyYAML for importing contracts. It speaks the Airbyte protocol over stdin and stdout and contains no Airbyte code.
 
 ## Use it
 
@@ -23,6 +23,13 @@ old table as soon as they start. Without it, data flows checkpoint by checkpoint
 plain stdin-to-stdout filter.
 
 Use one `--state-dir` per connection.
+
+### Try it without risk: observe mode
+
+With `--observe`, or `PIPELINE_GATE_MODE=observe` inside Airbyte, everything is delivered as it came and nothing is held back. The gate
+only learns, and reports what it would have blocked, in the log, alerts and console. `pipeline-gate report` then shows how often each
+check would have stopped a sync, and how often a person said that the data was right after all. Use it to see your own false alarm rate
+before you let the gate stop anything. A contract with `"mode": "enforce"` or `"mode": "observe"` decides for one connection.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -90,6 +97,7 @@ These environment variables are all optional. Set them with `ENV` in an image bu
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
+| `PIPELINE_GATE_MODE` | `enforce` | `observe` delivers everything and only reports. A connection's contract wins over it. |
 | `PIPELINE_GATE_HOLD_RUN` | `auto` | `auto` holds overwrite syncs. `always` and `never` also work. |
 | `PIPELINE_GATE_STATE_ROOT` | `/local/pipeline-gate` | Where history, quarantine and receipts are kept, one directory per connection |
 | `PIPELINE_GATE_CONTRACT` | `contract.json` in the connection's directory | Contract to apply |
@@ -99,10 +107,10 @@ These environment variables are all optional. Set them with `ENV` in an image bu
 Airbyte does not tell most destinations which connection they serve. The gate therefore recognises a connection by the destination's
 settings, leaving out credentials, and its set of streams. Adding or removing a stream starts a new history.
 
-## Get alerts in Slack and by email
+## Get alerts in Slack, by email and through a webhook
 
 Airbyte can tell you that a sync failed. It cannot tell you that a sync passed with records in quarantine, and self-managed Airbyte
-sends no email. To hear about both, write an `alerts.json`. Use `slack`, `email` or both:
+sends no email. To hear about both, write an `alerts.json`. Use any of `slack`, `email` and `webhook`:
 
 ```json
 {
@@ -111,6 +119,7 @@ sends no email. To hear about both, write an `alerts.json`. Use `slack`, `email`
     "host": "smtp.example.com", "username": "gate", "password": "...",
     "from": "gate@example.com", "to": ["data-team@example.com"]
   },
+  "webhook": {"url": "https://automation.example.com/gate", "secret": "at least 16 characters"},
   "names": {"faker": "Orders to warehouse"}
 }
 ```
@@ -127,7 +136,7 @@ and every connector that uses the volume can read it, so give it a mail account 
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `on` | All four | Which alerts to send: `blocked`, `quarantined`, `warning`, `recovered` |
+| `on` | All | Which alerts to send: `blocked`, `observed`, `quarantined`, `warning`, `recovered` |
 | `repeat_hours` | 24 | How long to stay silent while the same problem continues |
 | `names` | Directory name | A readable name for each connection, by the name of its state directory |
 | `email.security` | `starttls` | `starttls` (port 587), `tls` (port 465) or `none` (port 25, only without a password) |
@@ -137,7 +146,51 @@ and every connector that uses the volume can read it, so give it a mail account 
 - If records were lost on the way, Airbyte tries again by itself. You hear about it only if the next attempt is blocked too.
 - An alert never changes the result of a sync. If one cannot be sent, the log says so and the next sync tries again.
 - Messages name streams, fields and counts, never the values in your records.
+- The webhook gets JSON with the event, the findings of each stream and the hash of the receipt, to start whatever you automate. Its
+  `Pipeline-Gate-Signature: t=TIME,v1=SIGNATURE` header holds the hex HMAC-SHA256 of `TIME.BODY` with your secret. Check it, and refuse
+  old times.
 - There is no alert when the source or destination itself fails. Airbyte's own notifications cover that.
+
+## Keep bad data out of what runs next
+
+`pipeline-gate status` exits with 0 only if the last sync passed, the source reported no error, and the destination finished. Otherwise it
+exits with 3 and says why. Put it in front of dbt, or in an Airflow `BashOperator`:
+
+```bash
+pipeline-gate status --state-dir ./gate/faker --max-age-hours 26 && dbt build
+```
+
+It also fails for a sync that was loaded in observe mode but would have been blocked, and after a failed `reconcile`.
+
+## Repair a renamed field
+
+When a source renames a field, the gate blocks the sync and names the likely new name. If a person agrees, the values are loaded under the
+old name from the next sync on, so tables, models and dashboards stay as they are:
+
+```bash
+pipeline-gate accept --state-dir ./gate/faker --stream users --field email --rename-from email_address --reason "renamed in the CRM"
+```
+
+The console has a button for it. All other values in the record stay exactly as they were, a value that already has the old name is never
+replaced, and receipts count the renamed records. `pipeline-gate renames` lists renames and undoes them. A rename ends by itself once the
+catalog has the new field, or no longer has the old one.
+
+## Let an AI agent investigate
+
+`pipeline-gate mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdin and stdout. An agent can list connections,
+see why a sync was blocked and what was decided before, and propose a decision with its evidence. **A proposal changes nothing until a person
+approves it** in the console or on the command line.
+
+```json
+{"mcpServers": {"pipeline-gate": {"command": "pipeline-gate", "args": ["mcp", "--state-root", "/path/to/gate"]}}}
+```
+
+Inside Airbyte, use `kubectl` as the command, with the arguments `-n airbyte exec -i deploy/pipeline-gate-console --
+/opt/pipeline-gate/pipeline-gate mcp --state-root /local/pipeline-gate`.
+
+- The agent sees names of streams and fields, counts and reasons. It never sees a record, a key or who made a decision.
+- It can propose only what fits an open finding, one proposal at a time, and not again after a rejection until the next sync.
+- This holds for the MCP server. An agent that can also run commands on the same machine can do what the command line can.
 
 ## See and resolve blocks in the console
 
@@ -196,7 +249,8 @@ Add `--url` here too if the console has a web address.
 - After 10 wrong passwords, a name is locked for 15 minutes. Passwords have at least 12 characters and are stored as scrypt hashes.
 - Accounts are kept in `.console` in the state root. Anyone who can write to that volume can change them, and the gate's own state too.
 - There is no single sign-on, no two-factor sign-in, and no way to limit a person to some of the connections.
-- Only an emptied field and an unusually low number of records can be accepted. The other blocks mean that data was lost or damaged.
+- An emptied field, a low number of records, a change in size and sensitive data can be accepted. The other blocks mean that data was lost
+  or damaged, or that a spending limit was reached.
 - Accepting a field makes the gate relearn that field. Accepting a low number of records makes it relearn the whole stream.
 - The log keeps the reason for each decision and who made it. The activity log keeps sign-ins, changes to accounts, and who opened quarantined
   records.
@@ -254,9 +308,19 @@ Then move `quarantine.key` to where you keep other secrets. **Without it, nobody
 | Field is not in the catalog, so destinations would drop it | Warn (configurable) | No |
 | Field that is normally populated goes empty, with a guess at what it was renamed to | Block | 3 runs |
 | Far fewer records than usual | Block for overwrite, warn otherwise | 5 runs |
+| Typical size of a number field is 10 or more times larger or smaller than usual, such as cents for dollars | Block for overwrite, warn otherwise | 5 runs |
+| Payment card numbers, US social security numbers, or access keys in a field that has not held them before | Warn (configurable) | No |
+| Same primary key more than once in a full copy | Warn (configurable) | No |
+| Sync or month passes a limit on records, size or cost that you set | Block every stream | No |
 
 Limits come from each stream's own history, and blocked runs are never learned from. One blocked stream does not stop the others,
 unless they share a global checkpoint.
+
+- Card numbers must pass the checksum, and at least three records must hold one. Access keys are AWS, GitHub, Slack and live Stripe keys, and
+  private keys. A warning comes once: after that the field is known to hold such data. With `block`, it stays blocked until a person allows it.
+- Size is the median of an even sample of non-zero values. Primary keys and cursors are left out. A field that has always swung widely has to
+  move further.
+- Keys are compared for the first 500,000 records of a sync.
 
 ## Contract
 
@@ -265,7 +329,9 @@ Optional. Without one, the catalog and the defaults apply. A misspelt setting, s
 ```json
 {
   "version": 1,
+  "mode": "enforce",
   "policy": {"max_invalid_rate": 0.02, "on_unknown_field": "warn"},
+  "budget": {"max_records_per_run": 5000000, "max_cost_per_month": 500, "price_per_million_records": 15},
   "streams": {
     "public.orders": {
       "policy": {"on_volume_drop": "block"},
@@ -276,22 +342,41 @@ Optional. Without one, the catalog and the defaults apply. A misspelt setting, s
 ```
 
 Settings: `max_invalid_rate`, `min_records`, `max_fill_drop`, `on_unknown_field` (`ignore`, `warn`, `quarantine`, `block`),
-`on_volume_drop` (`auto`, `ignore`, `warn`, `block`) and `check_formats`. Rules: `not_null`, `min`, `max`, `enum`, `pattern`.
+`max_value_shift`, `on_volume_drop`, `on_value_shift` and `on_duplicate_key` (`auto`, `ignore`, `warn`, `block`), `on_sensitive_data`
+(`ignore`, `warn`, `block`) and `check_formats`. Rules: `not_null`, `min`, `max`, `above`, `below`, `min_length`, `max_length`, `enum`, `pattern`.
+
+Limits for `budget`: `max_records_per_run`, `max_gb_per_run`, `max_records_per_month` and `max_cost_per_month`. Cost is worked out from
+`price_per_million_records` and `price_per_gb`, which you set to what you pay; the numbers above are only an example. Months are in UTC, and size
+is that of the messages as JSON. The gate stops the delivery at the limit. The source is still read to the end.
+
+If you already keep contracts in the [Open Data Contract Standard](https://bitol.io), version 3, turn one into a contract for the gate:
+
+```bash
+pipeline-gate import-contract orders.odcs.yaml --catalog catalog.json > contract.json
+```
+
+It takes over required fields, primary keys, limits, lengths, patterns, allowed values, and the `nullValues` and `invalidValues` checks that must
+be 0. It lists everything else as not enforced, such as SQL checks and row counts.
 
 ## Operate it
 
 | Command | Purpose |
 | --- | --- |
-| `report` | Totals and the latest run, including whether the source, gate or destination was the bottleneck |
+| `status` | Exit with 0 only if the last sync can be used |
+| `report` | Totals, the track record of each check, and the latest run, including whether the source, gate or destination was the bottleneck |
 | `replay --commit` | Print quarantined records that pass the current contract, and remove them from quarantine |
 | `reconcile --counts counts.json` | Compare delivered records with rows that landed, to catch loss inside the destination |
 | `accept --stream S --field F --reason R` | Record that a flagged change is legitimate, and relearn |
+| `accept ... --rename-from NEW` | Load a renamed field under its old name |
+| `accept ... --allow-sensitive` | Allow sensitive data in a field |
+| `renames`, `proposals` | List or undo renames; list or reject what agents propose |
+| `import-contract`, `mcp` | Import an open data contract; serve an AI agent |
 | `create-key --state-root D --private-key FILE` | Encrypt quarantined records |
 | `console --state-root D` | Show all connections in a web page |
 | `console-link --state-root D --name N` | Print a link with which a person sets a password for the console |
-| `verify` | Check that no receipt has been edited or removed from the middle of the log |
+| `verify --expect HASH` | Check that no receipt has been edited or removed. The log of every sync ends with a hash to compare with. |
 
-Receipts never contain record values. `quarantine.jsonl` contains whole records, so [encrypt it](#encrypt-quarantined-records).
+Receipts never contain record values. `baseline.json` holds the median size of each number field. `quarantine.jsonl` contains whole records, so [encrypt it](#encrypt-quarantined-records).
 
 ## Evidence
 
@@ -304,7 +389,12 @@ and without the gate. After five good syncs of 2,000 users, each fault is inject
 | `email` renamed upstream | 0, 2,000 with every email missing | 3, previous 2,000 intact |
 | Source returns no users | 0, table emptied | 3, previous 2,000 intact |
 | 300 records lost in transit | 0, 1,700 | 3, previous 2,000 intact |
+| `age` sent 100 times larger | 0, 2,000 with wrong ages | 3, previous 2,000 intact |
 | 1% of records mistyped | 0, 2,000 including the bad ones | 0, 1,980 and 20 in quarantine |
+
+After the rename is approved, the same renamed data loads with all 2,000 emails in place. `status` gives 0 after a good sync and 3 after a
+blocked one. Ten clean syncs of all three `source-faker` streams, each with another seed, raised no finding. That is generated data: how often the
+gate is wrong about real data is not known yet, and observe mode is there to measure it.
 
 "Without gate" means the two connectors piped together, not the full Airbyte platform, which has checks of its own.
 
@@ -369,7 +459,8 @@ These were done with a browser inside Airbyte 2.6.1 with Postgres:
 
 Nobody outside the project has used the console yet, and no outside security review has been done.
 
-`evidence/bench.py` measures about 76,000 records per second (34 MB/s) on one core with 20-field records. Encrypting a
+`evidence/bench.py` measures about 66,000 records per second (29 MB/s) on one core with 20-field records. The checks for sensitive data and
+changed size cost about 30% of the speed. Encrypting a
 quarantined record takes about 0.06 milliseconds.
 
 ## Limits
@@ -384,7 +475,11 @@ quarantined record takes about 0.06 milliseconds.
 - Two connections with the same destination settings and the same streams share one history and cannot run at the same time.
 - A held sync is buffered in memory and then on the container's temporary disk, so it needs room for the whole sync.
 - `reconcile` needs row counts that you query yourself.
-- The receipt log detects edits, not removal of the newest entries or a full rewrite by someone with write access.
-- Quarantine is not deduplicated. If a run fails after quarantining records, the next run can quarantine them again.
-- Duplicate keys and hard deletes in the source are not detected.
+- By itself the receipt log detects edits, not removal of the newest entries or a full rewrite by someone with write access. `verify --expect` detects
+  both, if the sync logs are kept where that person cannot write.
+- Observe mode, renames, budgets, the webhook and the agent server have not been tested inside a running Airbyte, only with its connectors. If a
+  connection syncs only selected columns, Airbyte may remove a new field before the gate can see it, and then it cannot be renamed.
+- The checks for sensitive data know the formats listed above and nothing else. Names, addresses and other personal data are not recognised.
+- Quarantine is not deduplicated. If a run that is not held fails after quarantining records, the next run can quarantine them again.
+- Hard deletes in the source are not detected.
 - Linux and macOS only (it uses `flock`).
