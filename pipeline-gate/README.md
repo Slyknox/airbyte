@@ -239,7 +239,8 @@ workspace in the old one. Setting the workspace's `dataplaneGroupId` to the `AUT
 
 - Tested with one source, `source-faker`, and twelve destinations, on 2,000-record overwrite syncs. Inside Airbyte, only version 2.6.1 and
   only Postgres. Incremental syncs have not been tested inside Airbyte.
-- Snowflake, BigQuery, Redshift, Databricks and other cloud-only destinations have not been tested, because they need an account.
+- No data has been written to Snowflake, BigQuery, Redshift or Databricks yet, because that needs an account. Their gated images build,
+  start and send alerts. `evidence/run_bigquery.py` is ready to run the fault test against BigQuery.
 - Without the pin in step 4, the gate can be removed without a warning, by Airbyte's updater or by anyone who updates the connector.
   Only one upgrade has been tested, from 2.5.0 to 2.6.1.
 - Refuses connections that move records over sockets (`DATA_CHANNEL_MEDIUM=SOCKET`), because it cannot see those records.

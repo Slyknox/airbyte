@@ -51,14 +51,15 @@ def main() -> int:
             docker("run", "--rm", "-u", "0", "-v", f"{name}:/local", "--entrypoint", "chmod", args.gated, "777", "/local", check=True)
             target = TARGETS[kind]
             docker("run", "-d", "--name", name, "--network", name, "-v", f"{name}:/local", *target.server, check=True)
-            return compare(args, target, name, tmp)
+            return compare(args, target, name, tmp, ["--network", name])
         finally:
             docker("rm", "-fv", name)
             docker("volume", "rm", name)
             docker("network", "rm", name)
 
 
-def compare(args: argparse.Namespace, target: Target, name: str, tmp: Path) -> int:
+def compare(args: argparse.Namespace, target: Target, name: str, tmp: Path, options: list[str]) -> int:
+    """`options` are extra `docker run` arguments for the destination. A server, if there is one, is the container called `name`."""
     source_config = {"count": USERS, "seed": 7, "records_per_slice": 500, "parallelism": 1}
     (tmp / "source.json").write_text(json.dumps(source_config))
     source = ["run", "--rm", "-v", f"{tmp}:/work:ro", args.source]
@@ -78,12 +79,20 @@ def compare(args: argparse.Namespace, target: Target, name: str, tmp: Path) -> i
     write_catalog(1)
     read = docker(*source, "read", "--config", "/work/source.json", "--catalog", "/work/plain-catalog.json", check=True).stdout.splitlines()
     deadline = time.time() + 120
-    while docker("exec", name, *target.ready).returncode:
+    while target.server and docker("exec", name, *target.ready).returncode:
         assert time.time() < deadline, "the server did not start"
         time.sleep(1)
     for side in ("plain", "gated"):
         (tmp / f"{side}.json").write_text(json.dumps(target.config(name, side)))
-        docker("exec", name, *target.setup(side), check=True)
+        if target.server:
+            docker("exec", name, *target.setup(side), check=True)
+
+    def count(side: str) -> tuple[tuple[int, int], str]:
+        how = target.count(side)
+        if isinstance(how, tuple):
+            return how, ""
+        counted = docker("exec", name, *how)
+        return target.parse(counted.stdout.decode()) if counted.returncode == 0 else (-1, -1), counted.stderr.decode()[-500:]
 
     def renamed(message: dict, side: str) -> dict:
         if target.namespace:
@@ -105,15 +114,14 @@ def compare(args: argparse.Namespace, target: Target, name: str, tmp: Path) -> i
         payload = b"".join(json.dumps(m).encode() + b"\n" for m in sent)
         mounts = ["-v", f"{tmp}:/work:ro", "-v", f"{name}:/local"]
         image = args.gated if side == "gated" else args.plain
-        command = ["run", "-i", "--rm", "--network", name, *mounts, image]
+        command = ["run", "-i", "--rm", *options, *mounts, image]
         done = docker(*command, "write", "--config", f"/work/{side}.json", "--catalog", f"/work/{side}-catalog.json", input=payload)
-        counted = docker("exec", name, *target.count(side))
-        rows = target.parse(counted.stdout.decode()) if counted.returncode == 0 else (-1, -1)
+        rows, problem = count(side)
         out = messages(done.stdout)
         errors = [m["trace"]["error"]["message"] for m in out if m["type"] == "TRACE" and m["trace"]["type"] == "ERROR"]
         checkpoints = sum(m["type"] == "STATE" for m in out)
         reason = "" if done.returncode == 0 else errors[-1] if errors else (done.stderr or done.stdout).decode()[-1500:]
-        return done.returncode, rows, checkpoints, reason or counted.stderr.decode()[-500:]
+        return done.returncode, rows, checkpoints, reason or problem
 
     generation = 1
     for _ in range(5):

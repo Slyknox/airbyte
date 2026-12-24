@@ -34,9 +34,11 @@ def lines(output: str) -> tuple[int, int]:
 @dataclass
 class Target:
     config: Callable[[str, str], dict[str, Any]]  # server name, side ("plain" or "gated")
-    count: Callable[[str], list[str]]  # command that prints the users of one side
+    count: Callable[[str], list[str] | tuple[int, int]]  # users of one side, or the command that prints them in the server
     parse: Callable[[str], tuple[int, int]] = rows
-    server: list[str] = field(default_factory=lambda: [LOCAL_IMAGE, "sleep", "infinity"])  # `docker run` arguments
+    server: list[str] = field(
+        default_factory=lambda: [LOCAL_IMAGE, "sleep", "infinity"]
+    )  # `docker run` arguments; empty for a cloud service
     ready: list[str] = field(default_factory=lambda: ["true"])
     setup: Callable[[str], list[str]] = lambda side: ["true"]
     # Whether Airbyte lists it as supporting refreshes, which decides how Airbyte talks to it.
