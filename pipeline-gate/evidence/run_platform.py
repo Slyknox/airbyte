@@ -66,7 +66,8 @@ ALERTS = {
     "no fault": None,
     "email renamed upstream": "Sync blocked",
     "source returns no users": "Sync blocked",
-    "300 records lost in transit": None,  # Airbyte's retry puts it right, so nobody has to act.
+    # Airbyte's retry puts this right, so the only news is that the block from the fault before it is over.
+    "300 records lost in transit": "Sync is passing again",
     "1% of records mistyped": "some records quarantined",
 }
 

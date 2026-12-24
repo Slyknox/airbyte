@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import smtplib
 import ssl
 import time
@@ -103,13 +104,20 @@ def describe(
         lines.append("The sync is no longer blocked.")
     for key, s in receipt["streams"].items():
         for f in s["findings"]:
-            lines.append(f"- {key}: {f['detail']} ({SEVERITIES[f['severity']]})")
+            # The same error is found once for each checkpoint. The totals below give the number of records.
+            detail = f["detail"].rsplit(" (", 1)[0] if f["severity"] == "quarantine" else f["detail"]
+            line = f"- {key}: {detail} ({SEVERITIES[f['severity']]})"
+            if line not in lines:
+                lines.append(line)
     totals = {k: sum(s[k] for s in receipt["streams"].values()) for k in ("delivered", "quarantined", "withheld")}
     lines.append(f"Records: {totals['delivered']} delivered, {totals['quarantined']} quarantined, {totals['withheld']} held back.")
     if event == "blocked":
-        lines.append("The source will send the records that were held back again.")
-        if directory and any(f["check"] in ("field_vanished", "volume_drop") for s in receipt["streams"].values() for f in s["findings"]):
-            lines.append(f"If the change is intended, accept it: pipeline-gate accept --state-dir {directory}")
+        if totals["withheld"]:
+            lines.append("The source will send the records that were held back again.")
+        for key, s in receipt["streams"].items():
+            if directory and any(f["severity"] == "block" and f["check"] in ("field_vanished", "volume_drop") for f in s["findings"]):
+                command = ["pipeline-gate", "accept", "--state-dir", str(directory), "--stream", key, "--reason", "why it is right"]
+                lines.append(f"If the change to {key} is intended: {shlex.join(command)}")
     elif totals["quarantined"] and directory:
         lines.append(f"Quarantined records are in {directory / 'quarantine.jsonl'}")
     return f"{TITLES[event]}: {name}", "\n".join(lines)
@@ -202,7 +210,7 @@ def notify(
             if passed:
                 memory.pop(channel, None)
             continue
-        if retrying and store and event == "blocked" and last.get("event") != "blocked" and not last.get("waiting"):
+        if retrying and store and event == "blocked" and not last.get("waiting"):
             memory[channel] = {**last, "waiting": True}
             continue
         if passed and last.pop("waiting", False):

@@ -1,4 +1,5 @@
 import json
+import shlex
 import smtplib
 import socketserver
 import threading
@@ -103,6 +104,33 @@ def test_lost_records_are_reported_only_if_the_retry_fails_too(gate, slack):
     for messages in (GOOD, LOST, GOOD, LOST, INVALID):
         gate.write(messages)
     assert [t.splitlines()[0] for t in slack.texts] == ["*Sync passed, some records quarantined: 11111111-2222*"]
+
+
+def test_a_loss_that_the_retry_repairs_is_not_reported_while_another_block_is_open(gate, slack):
+    for messages in (MANY, LOST, GOOD):
+        gate.write(messages)
+    assert [t.splitlines()[0].split(":")[0] for t in slack.texts] == ["*Sync blocked", "*Sync is passing again"]
+
+
+def test_the_suggested_command_accepts_the_change(gate, slack):
+    for _ in range(5):
+        gate.write(GOOD)
+    vanished = [*(rec(i, email=None) for i in range(100)), state(1, count=100), status("COMPLETE")]
+    assert gate.write(vanished)[0] == 3
+    command = slack.texts[0].split("is intended: pipeline-gate ")[1].splitlines()[0]
+    assert cli.main(shlex.split(command)) == 0
+    assert gate.write(vanished)[0] == 0
+
+
+def test_an_empty_sync_does_not_promise_records_and_errors_are_listed_once(gate, slack):
+    for _ in range(5):
+        gate.write(GOOD)
+    gate.write([state(1, count=0), status("COMPLETE")])
+    assert "again" not in slack.texts[0]
+    first = [*(rec(i) for i in range(98)), rec(98, amount="x"), rec(99, amount="x"), state(1, count=100)]
+    second = [*(rec(i) for i in range(100, 199)), rec(199, amount="x"), state(2, count=100), status("COMPLETE")]
+    gate.write([*first, *second])
+    assert slack.texts[1].count("amount: expected") == 1 and "197 delivered, 3 quarantined" in slack.texts[1]
 
 
 def test_a_repair_does_not_repeat_an_older_warning(gate, slack):

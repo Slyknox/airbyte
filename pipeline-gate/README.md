@@ -123,7 +123,7 @@ and every connector that uses the volume can read it, so give it a mail account 
 | `email.port` | See above | Another port |
 
 - You get one message when a problem starts and one when a blocked sync passes again.
-- If records were lost on the way, Airbyte tries again by itself. You hear about it only if the second attempt is blocked too.
+- If records were lost on the way, Airbyte tries again by itself. You hear about it only if the next attempt is blocked too.
 - An alert never changes the result of a sync. If one cannot be sent, the log says so and the next sync tries again.
 - Messages name streams, fields and counts, never the values in your records.
 - There is no alert when the source or destination itself fails. Airbyte's own notifications cover that.
@@ -212,6 +212,10 @@ and TLS, and that it refuses a certificate it cannot trust. The real Slack servi
 | Source returns no users | Succeeds, table emptied | Fails with the reason, previous 2,000 intact |
 | 300 records lost in transit | Retried by Airbyte, 2,000 rows | Retried by Airbyte, 2,000 rows |
 | 1% of records mistyped | Succeeds, bad records loaded | Succeeds, 1,980 rows and 20 in quarantine |
+
+The gated side sends one alert, in Slack and by email, for each of the three faults that need somebody: the renamed field, the empty source
+and the mistyped records. A good sync sends none. The loss that Airbyte's retry repairs is not reported either: the only message then is
+that the earlier block is over.
 
 For lost records the gate adds nothing here except a clearer message: Airbyte and this destination already recover by themselves.
 The cluster had no internet access, so a stand-in for Airbyte's connector registry answered "not found" for the gated tag.
