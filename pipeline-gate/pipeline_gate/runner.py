@@ -13,8 +13,8 @@ import threading
 from pathlib import Path
 from typing import IO, Any, Callable, Iterator, Optional
 
-from pipeline_gate.contract import ContractError, compile_contract
-from pipeline_gate.gate import SPOOL_BYTES, Gate, restore
+from pipeline_gate.contract import ContractError, compile_budget, compile_contract, observing
+from pipeline_gate.gate import SPOOL_BYTES, Gate, now, restore
 from pipeline_gate.store import Store
 
 
@@ -40,10 +40,14 @@ def option(command: list[str], name: str) -> str:
 def summary(receipt: dict[str, Any]) -> Iterator[str]:
     for key, s in receipt["streams"].items():
         yield f"{key}: received {s['received']}, delivered {s['delivered']}, quarantined {s['quarantined']}, withheld {s['withheld']}"
+        for change, count in s.get("renamed", {}).items():
+            yield f"  renamed: {change} in {count} records" + (" (only to check them)" if receipt["mode"] == "observe" else "")
         for f in s["findings"]:
             yield f"  {f['severity']}: {f['check']}: {f['detail']}"
     for key, count in receipt["unknown_streams"].items():
         yield f"{key}: {count} records for a stream that is not in the catalog were not forwarded"
+    if receipt["mode"] == "observe":
+        yield "observe mode: everything was delivered, and nothing was held back"
     yield f"verdict {receipt['verdict']}, waiting mostly on {receipt['bottleneck']} {receipt['seconds']}"
 
 
@@ -52,13 +56,23 @@ def exit_code(receipt: dict[str, Any]) -> int:
 
 
 def run_gate(
-    sink: IO[bytes], catalog: str, store: Store, contract: Optional[str], log: Log, learn: bool = True, durable: bool = True
+    sink: IO[bytes],
+    catalog: str,
+    store: Store,
+    contract: Optional[str],
+    log: Log,
+    learn: bool = True,
+    durable: bool = True,
+    observe: bool = False,
+    **how: bool,
 ) -> dict[str, Any]:
     encrypted = store.prepare_quarantine()
-    contracts, skipped = compile_contract(load_json(catalog), load_json(contract))
+    rules = load_json(contract)
+    contracts, skipped = compile_contract(load_json(catalog), rules)
     for item in skipped:
         log(f"warning: schema keyword not enforced: {item}")
-    receipt = Gate(contracts, store, sink, learn=learn, durable=durable).run(sys.stdin.buffer)
+    gate = Gate(contracts, store, sink, learn, durable, compile_budget(rules), observe=observing(rules, observe), **how)
+    receipt = gate.run(sys.stdin.buffer)
     if not encrypted and any(s["quarantined"] for s in receipt["streams"].values()):
         log("warning: quarantined records are stored unencrypted; to encrypt them, run pipeline-gate create-key")
     return receipt
@@ -108,16 +122,34 @@ class Destination:
 
 
 def deliver(
-    command: list[str], store: Store, contract: Optional[str], *, hold: bool, log: Log, learn: bool = True, durable: bool = True
+    command: list[str],
+    store: Store,
+    contract: Optional[str],
+    *,
+    hold: bool,
+    log: Log,
+    learn: bool = True,
+    durable: bool = True,
+    observe: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Feeds stdin through the gate into a destination. With `hold`, the destination starts only once the whole sync has passed."""
+    """Feeds stdin through the gate into a destination. With `hold`, the destination starts only once the whole sync has passed.
+    With `observe`, it is never held."""
     store.prepare_quarantine()  # Also here, because a destination that has started could take a failure for an empty sync.
     catalog = option(command, "--catalog")
-    if hold:
+    observe = observing(load_json(contract), observe)
+
+    def confirm(receipt: dict[str, Any], succeeded: bool) -> None:
+        """The gate seals its receipt before the destination has finished, so how that ended is logged on its own. The hash goes to the
+        sync's log, which is kept elsewhere: with it, `verify --expect` can tell whether the end of the receipt log was cut off."""
+        last = store.append_receipt({"kind": "destination", "run_id": receipt["run_id"], "at": now(), "succeeded": succeeded})
+        log(f"receipt {last['hash']}")
+
+    if hold and not observe:
         with tempfile.SpooledTemporaryFile(max_size=SPOOL_BYTES) as held:
-            receipt = run_gate(held, catalog, store, contract, log, learn, durable)
+            receipt = run_gate(held, catalog, store, contract, log, learn, durable, held=True, wrapped=True)
             if receipt["verdict"] != "passed":
                 log("destination was not started")
+                log(f"receipt {receipt['hash']}")
                 return exit_code(receipt), receipt
             held.seek(0)
             destination = Destination(command)
@@ -129,10 +161,12 @@ def deliver(
                 taken = False
             finally:
                 succeeded = destination.finish()
+            confirm(receipt, succeeded and taken)
             return (OK if succeeded and taken else DOWNSTREAM), receipt
     destination = Destination(command)
     try:
-        receipt = run_gate(destination.stdin, catalog, store, contract, log, learn, durable)
+        receipt = run_gate(destination.stdin, catalog, store, contract, log, learn, durable, observe, wrapped=True)
     finally:
         succeeded = destination.finish()
+    confirm(receipt, succeeded)
     return exit_code(receipt) or (OK if succeeded else DOWNSTREAM), receipt

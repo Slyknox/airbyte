@@ -116,6 +116,21 @@ def main() -> int:
             query = urllib.parse.urlencode({"stream": "users", "error": error})
             opened = json.loads(call(f"/api/connections/orders/records?{query}"))
             check("the console opens the encrypted records", [r["data"]["amount"] for r in opened] == [SECRET] * 2)
+            propose = {"connection": "orders", "stream": "users", "field": "email", "action": "accept", "reason": "seen in the source"}
+            asked = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "propose_decision", "arguments": propose}}
+            serve_agent = [*base, image, "mcp", "--state-root", "/state", "--name", "Helper"]
+            answered = subprocess.run(serve_agent, input=json.dumps(asked) + "\n", capture_output=True, text=True).stdout
+            proposals = json.loads(call("/api/connections/orders"))["proposals"]
+            check("an agent's proposal reaches the console", '"isError": false' in answered and proposals[0]["by"] == "Helper (agent)")
+            check("a proposal by itself changes nothing", gate(None) == 3)
+            (root / "contract.yaml").write_text(
+                "{apiVersion: v3.1.0, kind: DataContract, schema: [{name: users, properties: [{name: id, required: true}]}]}"
+            )
+            convert = [*base, image, "import-contract", "/state/contract.yaml", "--catalog", "/state/catalog.json"]
+            check(
+                "an open data contract can be imported",
+                '"not_null": true' in subprocess.run(convert, capture_output=True, text=True).stdout,
+            )
             body = {"stream": "users", "field": "email", "reason": "evidence"}
             view = json.loads(call("/api/connections/orders/accept", body))
             check(

@@ -112,7 +112,10 @@ def test_a_new_key_leaves_old_records_readable(place):
     place.image.write(WORSE, AIRBYTE_CONNECTION_ID=NAME)
     entries = list(Store(place.root / NAME).read_quarantine())
     assert len({e["key"] for e in entries}) == 2
-    assert [json.loads(vault.unseal(e, place.key)["message"])["record"]["data"]["amount"] for e in entries] == ["SECRETVALUE", "OTHERSECRET"]
+    assert [json.loads(vault.unseal(e, place.key)["message"])["record"]["data"]["amount"] for e in entries] == [
+        "SECRETVALUE",
+        "OTHERSECRET",
+    ]
     place.key.write_text(old)
     with pytest.raises(vault.KeyProblem, match="another private key"):
         vault.unseal(entries[1], place.key)

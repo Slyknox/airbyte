@@ -1,4 +1,4 @@
-"""Tells people about a sync through Slack and email.
+"""Tells people about a sync through Slack and email, and other systems through a signed webhook.
 
 An alert must never change the outcome of a sync, so every problem here ends in a log line. Alerts name streams, fields and counts,
 never record values.
@@ -6,6 +6,8 @@ never record values.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import shlex
@@ -20,20 +22,20 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 from pipeline_gate.contract import ContractError
+from pipeline_gate.ledger import ACCEPTABLE, STOPS
 from pipeline_gate.store import Store, canonical
 
 
 TIMEOUT = 10
 TITLES = {
     "blocked": "Sync blocked",
+    "observed": "Sync delivered, but would have been blocked",
     "quarantined": "Sync passed, some records quarantined",
     "warning": "Sync passed with a warning",
     "recovered": "Sync is passing again",
 }
-SEVERITIES = {"block": "blocked", "quarantine": "quarantined", "warn": "warning"}
-# Blocks that a person can declare right. The others mean that data was lost or damaged.
-ACCEPTABLE = ("field_vanished", "volume_drop")
-SETTINGS = {"slack", "email", "on", "repeat_hours", "names"}
+SEVERITIES = {"block": "blocked", "observe": "observed", "quarantine": "quarantined", "warn": "warning"}
+SETTINGS = {"slack", "email", "webhook", "on", "repeat_hours", "names"}
 EMAIL_SETTINGS = {"host", "port", "security", "username", "password", "from", "to"}
 PORTS = {"starttls": 587, "tls": 465, "none": 25}
 # The packaged executable looks for certificates where Debian keeps them, but destination images use several distributions.
@@ -55,21 +57,26 @@ def load(path: Path) -> dict[str, Any]:
         raise ContractError(f"{path} is not valid JSON") from None
     need(isinstance(settings, dict), "expected a JSON object")
     need(not set(settings) - SETTINGS, f"unknown setting; use {', '.join(sorted(SETTINGS))}")
-    need("slack" in settings or "email" in settings, "needs slack, email or both")
+    need({"slack", "email", "webhook"} & set(settings), "needs slack, email or webhook")
     events = settings.setdefault("on", list(TITLES))
     need(isinstance(events, list) and all(e in list(TITLES) for e in events), f"'on' must be a list of {', '.join(TITLES)}")
     hours = settings.setdefault("repeat_hours", 24)
     need(isinstance(hours, (int, float)) and not isinstance(hours, bool) and hours >= 0, "repeat_hours must be a number, 0 or more")
     names = settings.setdefault("names", {})
     need(isinstance(names, dict) and all(isinstance(n, str) for n in names.values()), "names must map directory names to text")
+
+    def is_address(url: Any) -> bool:
+        return isinstance(url, str) and urlsplit(url).scheme in ("http", "https") and bool(urlsplit(url).hostname)
+
     if "slack" in settings:
         slack = settings["slack"]
         need(isinstance(slack, dict) and set(slack) == {"webhook_url"}, "slack takes exactly one setting, webhook_url")
-        url = slack["webhook_url"]
-        need(
-            isinstance(url, str) and urlsplit(url).scheme in ("http", "https") and urlsplit(url).hostname,
-            "webhook_url is not a web address",
-        )
+        need(is_address(slack["webhook_url"]), "webhook_url is not a web address")
+    if "webhook" in settings:
+        hook = settings["webhook"]
+        need(isinstance(hook, dict) and set(hook) == {"url", "secret"}, "webhook takes exactly two settings, url and secret")
+        need(is_address(hook["url"]), "webhook url is not a web address")
+        need(isinstance(hook["secret"], str) and len(hook["secret"]) >= 16, "webhook secret must have at least 16 characters")
     if "email" in settings:
         email = settings["email"]
         need(isinstance(email, dict) and not set(email) - EMAIL_SETTINGS, f"email takes only {', '.join(sorted(EMAIL_SETTINGS))}")
@@ -113,19 +120,25 @@ def describe(
                 lines.append(line)
     totals = {k: sum(s[k] for s in receipt["streams"].values()) for k in ("delivered", "quarantined", "withheld")}
     lines.append(f"Records: {totals['delivered']} delivered, {totals['quarantined']} quarantined, {totals['withheld']} held back.")
-    if event == "blocked":
+    if event in ("blocked", "observed"):
+        if event == "observed":
+            lines.append("The gate is in observe mode, so everything was delivered as it came.")
         if totals["withheld"]:
             lines.append("The source will send the records that were held back again.")
         for key, s in receipt["streams"].items():
             for f in s["findings"]:
-                if not directory or f["severity"] != "block" or f["check"] not in ACCEPTABLE:
+                if not directory or f["severity"] not in STOPS or f["check"] not in ACCEPTABLE:
                     continue
-                name = f.get("field")
+                field = f.get("field")
                 command = ["pipeline-gate", "accept", "--state-dir", str(directory), "--stream", key]
-                command += [*(["--field", name] if name else []), "--reason", "why it is right"]
-                line = f"If the change to {f'{key}.{name}' if name else key} is intended: {shlex.join(command)}"
-                if line not in lines:
-                    lines.append(line)
+                command += [*(["--field", field] if field else []), "--reason", "why it is right"]
+                what = f"{key}.{field}" if field else key
+                hints = [f"If the change to {what} is intended: {shlex.join(command)}"]
+                if f["check"] == "sensitive_data":
+                    hints = [f"If {what} may hold this: {shlex.join([*command, '--allow-sensitive'])}"]
+                for new in f.get("candidates", []):
+                    hints.append(f"If {new} is the new name of {what}, load it as {field}: {shlex.join([*command, '--rename-from', new])}")
+                lines += [line for line in hints if line not in lines]
     elif totals["quarantined"] and directory:
         lines.append(f"Quarantined records are in {directory / 'quarantine.jsonl'}")
     return f"{TITLES[event]}: {name}", "\n".join(lines)
@@ -141,7 +154,7 @@ def tls() -> ssl.SSLContext:
     return context
 
 
-def post_slack(settings: dict[str, Any], title: str, text: str) -> None:
+def post_slack(settings: dict[str, Any], title: str, text: str, _: dict[str, Any]) -> None:
     # Stream and field names come from the source, and Slack would act on markup in them, such as <!channel>.
     safe = f"*{title}*\n{text}".replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     request = urllib.request.Request(settings["webhook_url"], canonical({"text": safe}), {"Content-Type": "application/json"})
@@ -149,7 +162,31 @@ def post_slack(settings: dict[str, Any], title: str, text: str) -> None:
         response.read(100)
 
 
-def send_email(settings: dict[str, Any], title: str, text: str) -> None:
+def post_webhook(settings: dict[str, Any], title: str, text: str, facts: dict[str, Any]) -> None:
+    """The signature covers the time and the body, so that the receiver can refuse forged messages and old ones sent again."""
+    body, at = canonical({**facts, "title": title, "text": text}), str(int(time.time()))
+    signature = hmac.new(settings["secret"].encode(), at.encode() + b"." + body, hashlib.sha256).hexdigest()
+    headers = {"Content-Type": "application/json", "Pipeline-Gate-Signature": f"t={at},v1={signature}"}
+    request = urllib.request.Request(settings["url"], body, headers)
+    with urllib.request.urlopen(request, timeout=TIMEOUT, context=tls()) as response:
+        response.read(100)
+
+
+def facts_of(event: str, receipt: dict[str, Any], name: str, context: list[str]) -> dict[str, Any]:
+    kept = ("received", "delivered", "quarantined", "withheld", "findings")
+    return {
+        "event": event,
+        "connection": name,
+        "context": context,
+        "run_id": receipt["run_id"],
+        "receipt": receipt["hash"],
+        "started_at": receipt["started_at"],
+        "finished_at": receipt["finished_at"],
+        "streams": {key: {k: s[k] for k in kept} for key, s in receipt["streams"].items()},
+    }
+
+
+def send_email(settings: dict[str, Any], title: str, text: str, _: dict[str, Any]) -> None:
     message = EmailMessage()
     message["Subject"] = "[Pipeline Gate] " + " ".join(title.split())
     message["From"], message["To"] = settings["from"], ", ".join(settings["to"])
@@ -169,7 +206,8 @@ def send_email(settings: dict[str, Any], title: str, text: str) -> None:
         raise smtplib.SMTPRecipientsRefused(refused)
 
 
-CHANNELS: dict[str, Callable[[dict[str, Any], str, str], None]] = {"slack": post_slack, "email": send_email}
+Channel = Callable[[dict[str, Any], str, str, dict[str, Any]], None]
+CHANNELS: dict[str, Channel] = {"slack": post_slack, "email": send_email, "webhook": post_webhook}
 
 
 def reason(error: Exception) -> str:
@@ -186,10 +224,10 @@ def reason(error: Exception) -> str:
     return type(cause).__name__
 
 
-def deliver(settings: dict[str, Any], channel: str, title: str, text: str) -> Optional[str]:
+def deliver(settings: dict[str, Any], channel: str, title: str, text: str, facts: dict[str, Any]) -> Optional[str]:
     """Returns the problem, or None once the message has been handed over."""
     try:
-        CHANNELS[channel](settings[channel], title, text)
+        CHANNELS[channel](settings[channel], title, text, facts)
     except Exception as e:  # noqa: BLE001 - whatever goes wrong with an alert, the sync goes on
         return reason(e)
     return None
@@ -226,7 +264,7 @@ def notify(
         if event == last.get("event") and marks == last.get("marks") and time.time() - last["at"] < settings["repeat_hours"] * 3600:
             continue
         title, text = describe(event, receipt, name, context, store.directory if store else None, was_blocked and event != "recovered")
-        problem = deliver(settings, channel, title, text)
+        problem = deliver(settings, channel, title, text, facts_of(event, receipt, name, context))
         if problem:
             problems.append(f"the {channel} alert was not sent: {problem}")  # Not remembered, so the next sync tries again.
         elif event == "recovered":

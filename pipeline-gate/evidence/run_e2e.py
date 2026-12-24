@@ -57,12 +57,20 @@ def corrupt_one_percent(messages: list[dict]) -> list[dict]:
     return messages
 
 
+def change_unit(messages: list[dict]) -> list[dict]:
+    for m in messages:
+        if is_user(m):
+            m["record"]["data"]["age"] *= 100
+    return messages
+
+
 # fault, expected (rows, rows with email) when ungated, the same when gated, expected gate exit code
 CASES: list[tuple[str, Callable, tuple[int, int], tuple[int, int], int]] = [
     ("no fault", lambda m: m, (USERS, USERS), (USERS, USERS), 0),
     ("email renamed upstream", rename_email, (USERS, 0), (USERS, USERS), 3),
     ("source returns no users", empty, (0, 0), (USERS, USERS), 3),
     ("300 records lost in transit", lose_records, (USERS - 300, USERS - 300), (USERS, USERS), 3),
+    ("age sent in another unit, 100 times larger", change_unit, (USERS, USERS), (USERS, USERS), 3),
     ("1% of records mistyped", corrupt_one_percent, (USERS, USERS), (USERS - 20, USERS - 20), 0),
 ]
 
@@ -121,6 +129,22 @@ def main() -> int:
             print(f"| {name} | {cells[0]} | {cells[1]} | {'yes' if good else 'NO'} |")
             for label, gated in (("plain", False), ("gated", True)):
                 sync(label, lambda m: m, gated)
+
+        # What a person decides after a block, and what follows from it.
+        blocked, _ = sync("gated", rename_email, True)
+        decide = [sys.executable, "-m", "pipeline_gate", "accept", "--state-dir", str(tmp / "gated-state"), "--stream", "users"]
+        decide += ["--field", "email", "--rename-from", "email_address", "--reason", "evidence"]
+        subprocess.run(decide, check=True, capture_output=True, env=env)
+        repaired = sync("gated", rename_email, True)
+        good = blocked == 3 and repaired == (0, (USERS, USERS))
+        failures += not good
+        print(f"\nRename approved, then synced again: {repaired}, as expected: {'yes' if good else 'NO'}")
+        check = [sys.executable, "-m", "pipeline_gate", "status", "--state-dir", str(tmp / "gated-state")]
+        ready = subprocess.run(check, capture_output=True, env=env).returncode
+        sync("gated", empty, True)
+        stopped = subprocess.run(check, capture_output=True, env=env).returncode
+        failures += (ready, stopped) != (0, 3)
+        print(f"status after a good and after a blocked sync: {ready}, {stopped}")
     return 1 if failures else 0
 
 

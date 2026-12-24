@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import secrets
 import tempfile
 import time
 import uuid
@@ -16,7 +18,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import IO, Any, Iterable, Optional
 
-from pipeline_gate.contract import StreamContract, stream_key
+from pipeline_gate import signals
+from pipeline_gate.contract import Budget, StreamContract, stream_key
 from pipeline_gate.store import HISTORY_LIMIT, Store, canonical, expected_fill, volume_floor
 
 
@@ -58,6 +61,19 @@ def restore(line: bytes) -> bytes:
     return json.dumps(message).encode() + b"\n"
 
 
+# Numbers are carried through a rename as marked text, because reading them as floats could change their last digits.
+_MARK = secrets.token_hex(8)
+_MARKED = re.compile(rf'"{_MARK}([^"]*)"'.encode())
+
+
+def rename_field(line: bytes, new: str, old: str) -> bytes:
+    """The same record with a field under its old name. An empty field that already has the old name makes way."""
+    message = json.loads(line, parse_float=lambda text: _MARK + text)
+    data = message["record"]["data"]
+    message["record"]["data"] = {old if k == new else k: v for k, v in data.items() if k != old}
+    return _MARKED.sub(rb"\1", json.dumps(message).encode()) + b"\n"
+
+
 def _json_type(value: Any) -> str:
     if isinstance(value, bool):
         return "boolean"
@@ -72,6 +88,7 @@ class Batch:
     def __init__(self) -> None:
         self.received = 0
         self.valid = 0
+        self.bytes = 0
         self.filled: Counter[str] = Counter()
         self.unknown: Counter[tuple[str, str]] = Counter()
         self.errors: Counter[str] = Counter()
@@ -95,28 +112,74 @@ class StreamRun:
     unknown: Counter = field(default_factory=Counter)
     lowest_fill: dict[str, float] = field(default_factory=dict)
     blocked: bool = False
+    would_block: bool = False
+    bytes: int = 0
+    renames: dict[str, str] = field(default_factory=dict)
+    renamed: Counter = field(default_factory=Counter)
+    sensitive: signals.Sensitive = field(default_factory=signals.Sensitive)
+    known_sensitive: dict[str, list[str]] = field(default_factory=dict)
+    scale: signals.Scale = field(default_factory=lambda: signals.Scale(()))
+    on_duplicate: str = "ignore"
+    keys: set = field(default_factory=set)
+    repeated: int = 0
     status: Optional[str] = None
     findings: list[dict[str, Any]] = field(default_factory=list)
     digest: Any = field(default_factory=hashlib.sha256)
 
-    def note(self, severity: str, check: str, detail: str, name: Optional[str] = None) -> None:
-        entry = {"severity": severity, "check": check, "detail": detail, **({"field": name} if name else {})}
+    def replaces(self) -> bool:
+        return self.contract.sync_mode.startswith("overwrite")
+
+    def note(self, severity: str, check: str, detail: str, name: Optional[str] = None, **more: Any) -> None:
+        entry = {"severity": severity, "check": check, "detail": detail, **({"field": name} if name else {}), **more}
         if entry not in self.findings and len(self.findings) < MAX_FINDINGS:
             self.findings.append(entry)
 
 
 class Gate:
     def __init__(
-        self, contracts: dict[str, StreamContract], store: Store, sink: IO[bytes], learn: bool = True, durable: bool = True
+        self,
+        contracts: dict[str, StreamContract],
+        store: Store,
+        sink: IO[bytes],
+        learn: bool = True,
+        durable: bool = True,
+        budget: Optional[Budget] = None,
+        observe: bool = False,
+        held: bool = False,
+        wrapped: bool = False,
     ) -> None:
+        """With `observe`, everything is delivered as it came, and findings only say what would have been done. With `held`, the sink is
+        not the destination yet, and reaches it only if the whole sync passes. With `wrapped`, the caller records how the destination ended."""
         self.store = store
         self.sink = sink
         self.learn = learn
         self.durable = durable
         self.baseline = store.load_baseline()
+        self.observe = observe
+        self.held = held
+        self.wrapped = wrapped
         self.streams = {k: StreamRun(c, self.baseline.get(k, [])) for k, c in contracts.items()}
+        for key, renames in store.load_renames().items():
+            if key in self.streams:
+                run, known = self.streams[key], contracts[key].known
+                # Once the catalog has the new name, or has lost the old one, the rename has served its purpose.
+                run.renames = {new: old for new, old in renames.items() if old in known and new not in known}
+        for run in self.streams.values():
+            policy = run.contract.policy
+            run.known_sensitive = signals.known_sensitive(run.history)
+            if policy["on_value_shift"] != "ignore":
+                run.scale = signals.Scale(run.contract.numeric)
+            if run.contract.primary_key:
+                action = policy["on_duplicate_key"]
+                run.on_duplicate = action if action != "auto" else "warn" if run.replaces() else "ignore"
+        self.keys = signals.Keys()
+        self.budget = budget
+        self.over_budget = False
+        self.accepted = [0, 0]  # Records and bytes of this sync that count towards the budget.
         self.run_id = uuid.uuid4().hex
         self.started_at = now()
+        self.earlier = store.delivered_in(self.started_at[:7]) if budget else (0, 0)
+        self.quarantine_size = store.quarantine_size()
         self.seconds = {"source": 0.0, "destination": 0.0, "total": 0.0}
         self.unparsed = 0
         self.unknown_streams: Counter[str] = Counter()
@@ -183,22 +246,51 @@ class Gate:
         batch, contract = run.batch, run.contract
         batch.received += 1
         data = record.get("data")
+        if run.renames and isinstance(data, dict):
+            for new, old in run.renames.items():
+                if new in data and data.get(old) is None:
+                    data = {old if k == new else k: v for k, v in data.items() if k != old}
+                    run.renamed[new] += 1
+                    if not self.observe:
+                        line = rename_field(line, new, old)
         error = contract.validate(data)
         if isinstance(data, dict):
+            if contract.policy["on_sensitive_data"] != "ignore":
+                run.sensitive.look(line, data)
+            run.scale.add(run.received, data)
+            if run.on_duplicate != "ignore" and error is None:
+                if not self.keys.is_new(run.keys, tuple(data[k] for k in contract.primary_key)):
+                    run.repeated += 1
             batch.filled.update(k for k, v in data.items() if v is not None and k in contract.known)
             if contract.known and not contract.known.issuperset(data):
                 extra = [k for k in data if k not in contract.known]
                 batch.unknown.update((k, _json_type(data[k])) for k in extra)
                 if error is None and contract.policy["on_unknown_field"] == "quarantine":
                     error = f"{extra[0]}: field is not in the catalog"
-        if error is None:
-            batch.valid += 1
-            batch.lines.write(line)
-        else:
+        if error is not None:
             batch.errors[error] += 1
+        if error is None or self.observe:
+            batch.valid += 1
+            batch.bytes += len(line)
+            batch.lines.write(line)
+            if self.budget:
+                self._charge(len(line))
+        else:
             batch.quarantine.append(
                 {"run_id": self.run_id, "at": now(), "stream": key, "error": error, "message": line.decode().rstrip("\n")}
             )
+
+    def _charge(self, size: int) -> None:
+        assert self.budget
+        self.accepted[0] += 1
+        self.accepted[1] += size
+        if self.over_budget:
+            return
+        problem = self.budget.exceeded(*self.accepted, *self.earlier)
+        if problem:
+            self.over_budget = True
+            for run in self.streams.values():
+                self._block(run, "budget", problem)
 
     def _state(self, line: bytes, state: dict[str, Any]) -> None:
         descriptor = (state.get("stream") or {}).get("stream_descriptor")
@@ -274,13 +366,16 @@ class Gate:
             return
         invalid = sum(batch.errors.values())
         for error, count in batch.errors.most_common(5):
-            run.note("quarantine", "record", f"{error} ({count} records)")
+            run.note("observe" if self.observe else "quarantine", "record", f"{error} ({count} records)")
         for (name, kind), count in batch.unknown.items():
             if policy["on_unknown_field"] == "block":
                 self._block(run, "unknown_field", f"{name} ({kind}) is not in the catalog", name)
             elif policy["on_unknown_field"] == "warn":
                 run.note("warn", "unknown_field", f"{name} ({kind}) is not in the catalog, so destinations will drop it", name)
-        if invalid and not self.durable:
+        self._judge_signals(run)
+        if run.blocked:
+            return
+        if invalid and not self.durable and not self.observe:
             self._block(run, "quarantine_unavailable", f"{invalid} invalid records, and there is no durable place to quarantine them")
             return
         if batch.received >= policy["min_records"]:
@@ -291,6 +386,22 @@ class Gate:
                 self._judge_fill(run, "lowest_fill", batch.received, batch.filled, batch.unknown)
                 for name in run.contract.fields:
                     run.lowest_fill[name] = min(run.lowest_fill.get(name, 1.0), batch.filled[name] / batch.received)
+
+    def _judge_signals(self, run: StreamRun) -> None:
+        policy = run.contract.policy
+        for name, kind, _ in run.sensitive.confirmed():
+            if kind not in run.known_sensitive.get(name, []):
+                # Without a count, because it is found again at every checkpoint.
+                self._act(run, policy["on_sensitive_data"], "sensitive_data", f"{name} contains {kind}", name)
+        if run.repeated and run.on_duplicate == "block":
+            self._block(run, "duplicate_key", "the same primary key arrived more than once")
+
+    def _act(self, run: StreamRun, action: str, check: str, detail: str, name: Optional[str] = None) -> None:
+        """`auto` blocks where bad data would replace good data, and warns elsewhere."""
+        if action == "block" or (action == "auto" and run.replaces()):
+            self._block(run, check, detail, name)
+        elif action != "ignore":
+            run.note("warn", check, detail, name)
 
     def _judge_fill(self, run: StreamRun, measure: str, total: int, filled: Counter, unknown: Counter) -> None:
         """Compares one checkpoint with the emptiest normal checkpoint, or a whole run with the normal run."""
@@ -304,7 +415,7 @@ class Gate:
                 candidates = sorted({k for (k, _), n in unknown.items() if n / total >= usual - rate})
                 if candidates:
                     detail += f"; possibly renamed to {' or '.join(candidates)}"
-                self._block(run, "field_vanished", detail, name)
+                self._block(run, "field_vanished", detail, name, **({"candidates": candidates} if candidates else {}))
 
     def _judge_run(self, run: StreamRun) -> None:
         """Checks that need the whole stream: volume, and fill rates when every checkpoint was too small to judge."""
@@ -314,21 +425,27 @@ class Gate:
         total = run.seen + run.batch.received
         if total >= policy["min_records"]:
             self._judge_fill(run, "fill", total, run.filled + run.batch.filled, run.unknown + run.batch.unknown)
+        if run.repeated and run.on_duplicate == "warn" and not run.blocked:
+            run.note("warn", "duplicate_key", f"{run.repeated} of {total} records repeat a primary key")
+        for name, size in run.scale.medians(policy["min_records"]).items():
+            ratio = signals.scale_shift(run.history, name, size, policy["max_value_shift"])
+            if ratio:
+                self._act(run, policy["on_value_shift"], "value_shift", f"{name} is {signals.times(ratio)} than usual", name)
         floor = volume_floor(run.history)
-        action = policy["on_volume_drop"]
-        if floor is None or total >= floor or action == "ignore" or run.blocked:
-            return
-        detail = f"{run.received} records, expected at least {floor:.0f}"
-        if action == "block" or (action == "auto" and run.contract.sync_mode.startswith("overwrite")):
-            self._block(run, "volume_drop", detail)
-        else:
-            run.note("warn", "volume_drop", detail)
+        if floor is not None and total < floor and not run.blocked:
+            self._act(run, policy["on_volume_drop"], "volume_drop", f"{run.received} records, expected at least {floor:.0f}")
 
-    def _block(self, run: StreamRun, check: str, detail: str, name: Optional[str] = None) -> None:
-        run.note("block", check, detail, name)
+    def _block(self, run: StreamRun, check: str, detail: str, name: Optional[str] = None, **more: Any) -> None:
+        if self.observe:
+            run.note("observe", check, detail, name, **more)
+            run.would_block = True
+            return
+        run.note("block", check, detail, name, **more)
         if not run.blocked:
             run.blocked = True
             run.withheld += run.batch.received
+            self.accepted[0] -= run.batch.valid
+            self.accepted[1] -= run.batch.bytes
             run.batch = Batch()
 
     # Output
@@ -345,6 +462,7 @@ class Gate:
             run.digest.update(line)
         batch.lines.close()
         run.delivered += batch.valid
+        run.bytes += batch.bytes
         run.quarantined += batch.received - batch.valid
         run.seen += batch.received
         run.filled.update(batch.filled)
@@ -366,6 +484,14 @@ class Gate:
 
     def _seal(self, verdict: str) -> dict[str, Any]:
         streams = {}
+        if self.held and verdict == "blocked":
+            # What was let through never left this machine, and the source sends all of it again.
+            self.store.rewind_quarantine(self.quarantine_size)
+            for run in self.streams.values():
+                run.withheld += run.delivered + run.quarantined
+                run.checkpoints_withheld += run.checkpoints_released
+                run.delivered = run.quarantined = run.bytes = run.checkpoints_released = 0
+                run.digest = hashlib.sha256()
         for key, run in self.streams.items():
             if verdict == "destination_failed":
                 run.withheld = run.received - run.delivered - run.quarantined
@@ -381,6 +507,9 @@ class Gate:
                 "checkpoints_withheld": run.checkpoints_withheld,
                 "source_status": run.status,
                 "blocked": run.blocked,
+                "bytes": run.bytes,
+                **({"would_block": True} if run.would_block else {}),
+                **({"renamed": {f"{new} to {run.renames[new]}": n for new, n in run.renamed.items()}} if run.renamed else {}),
                 "delivered_sha256": run.digest.hexdigest(),
                 "findings": run.findings,
             }
@@ -395,6 +524,8 @@ class Gate:
                 "started_at": self.started_at,
                 "finished_at": now(),
                 "verdict": verdict,
+                "mode": "observe" if self.observe else "enforce",
+                **({"wrapped": True} if self.wrapped else {}),
                 "source_error": self.source_error,
                 "unparsed_lines": self.unparsed,
                 "unknown_streams": dict(self.unknown_streams),
@@ -406,12 +537,21 @@ class Gate:
 
     def _learn(self) -> None:
         for key, run in self.streams.items():
-            if self.uses_status and run.status != "COMPLETE":
+            if run.would_block or (self.uses_status and run.status != "COMPLETE"):
                 continue
             entry: dict[str, Any] = {"records": run.seen}
             if run.seen >= run.contract.policy["min_records"]:
                 entry["fill"] = {name: round(run.filled[name] / run.seen, 4) for name in run.contract.fields}
             if run.lowest_fill:
                 entry["lowest_fill"] = {name: round(rate, 4) for name, rate in run.lowest_fill.items()}
+            scale = run.scale.medians(run.contract.policy["min_records"])
+            if scale:
+                entry["scale"] = scale
+            # Everything known so far, not only what this sync held, so that it is not forgotten when old syncs are.
+            sensitive = {name: set(kinds) for name, kinds in run.known_sensitive.items()}
+            for name, kind, _ in run.sensitive.confirmed():
+                sensitive.setdefault(name, set()).add(kind)
+            if sensitive:
+                entry["sensitive"] = {name: sorted(kinds) for name, kinds in sensitive.items()}
             self.baseline[key] = [*self.baseline.get(key, []), entry][-HISTORY_LIMIT:]
         self.store.save_baseline(self.baseline)

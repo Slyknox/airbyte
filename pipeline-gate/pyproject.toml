@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Holds Airbyte-protocol checkpoints until the records behind them pass validation."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["pynacl>=1.6.2"]
+dependencies = ["pynacl>=1.6.2", "pyyaml>=6.0.2"]
 
 [project.scripts]
 pipeline-gate = "pipeline_gate.cli:main"

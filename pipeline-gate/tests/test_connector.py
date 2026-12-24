@@ -72,7 +72,8 @@ def test_other_commands_reach_the_destination_unchanged(image):
 def test_good_sync_acknowledges_checkpoints_and_keeps_state_per_connection(image):
     code, states, errors, _ = image.write([rec(1), state(1, count=1), status("COMPLETE")])
     assert (code, len(states), errors) == (0, 1, [])
-    assert len(Store(image.tmp / "volume" / "11111111-2222").receipts()) == 1
+    kept = Store(image.tmp / "volume" / "11111111-2222").receipts()
+    assert [(r["kind"], r.get("succeeded")) for r in kept] == [("run", None), ("destination", True)]
 
 
 def test_blocked_sync_tells_airbyte_why_and_acknowledges_nothing(image):
@@ -93,7 +94,9 @@ def test_quarantined_records_are_counted_out_for_the_destination_and_reported_to
     assert set(acknowledged) == {"type", "stream", "sourceStats", "destinationStats"}
 
 
-@pytest.mark.parametrize("claimed,records,failure_type", [(5, [rec(1)], "transient_error"), (20, [rec("x") for _ in range(20)], "config_error")])
+@pytest.mark.parametrize(
+    "claimed,records,failure_type", [(5, [rec(1)], "transient_error"), (20, [rec("x") for _ in range(20)], "config_error")]
+)
 def test_airbyte_retries_only_what_a_retry_can_fix(image, claimed, records, failure_type):
     _, _, errors, _ = image.write([*records, state(1, count=claimed)])
     assert errors[0]["failure_type"] == failure_type
@@ -129,17 +132,25 @@ def test_contract_is_picked_up_from_the_volume(image):
     assert image.write([*(rec(i) for i in range(20)), state(1)])[0] == 3
 
 
-@pytest.mark.parametrize("setting,mode,held", [("auto", "overwrite", True), ("auto", "append", False), ("always", "append", True), ("never", "overwrite", False)])
+@pytest.mark.parametrize(
+    "setting,mode,held", [("auto", "overwrite", True), ("auto", "append", False), ("always", "append", True), ("never", "overwrite", False)]
+)
 def test_hold(setting, mode, held):
     assert connector.should_hold(setting, catalog("users", mode=mode)) is held
 
 
 def test_cancelled_sync_stops_the_destination_before_its_input_ends(image):
     (image.tmp / "config.json").write_text("{}")
-    image.script.write_text("import sys, time\nopen(sys.argv[1], 'w').write('started')\nsys.stdin.read()\nopen(sys.argv[1], 'w').write('finished')\n")
+    image.script.write_text(
+        "import sys, time\nopen(sys.argv[1], 'w').write('started')\nsys.stdin.read()\nopen(sys.argv[1], 'w').write('finished')\n"
+    )
     path = image.tmp / "catalog.json"
     path.write_text(json.dumps(catalog("users")))
-    process = subprocess.Popen(image.command(True, "write", "--config", str(image.tmp / "config.json"), "--catalog", str(path), "--x"), stdin=subprocess.PIPE, env=image.env)
+    process = subprocess.Popen(
+        image.command(True, "write", "--config", str(image.tmp / "config.json"), "--catalog", str(path), "--x"),
+        stdin=subprocess.PIPE,
+        env=image.env,
+    )
     deadline = time.time() + 20
     while not (image.landed.exists() and image.landed.read_text()) and time.time() < deadline:
         time.sleep(0.05)
@@ -171,3 +182,32 @@ def test_replacing_sync_that_airbyte_calls_append(image, minimum, code, held):
     result, states, errors, _ = image.write([state(9, count=0), status("COMPLETE")], catalog=c)
     assert result == code, "an empty source must not empty the table"
     assert not held or (states == [] and "0 records, expected at least" in errors[0]["message"] and not image.landed.exists())
+
+
+def test_observe_mode_delivers_a_sync_that_would_be_blocked_and_says_so(image):
+    messages = [rec("x"), *(rec(i) for i in range(9)), state(1, count=11), status("COMPLETE")]
+    code, states, errors, logs = image.write(messages, mode="overwrite", PIPELINE_GATE_MODE="observe")
+    assert (code, len(states), errors) == (0, 1, [])
+    assert [json.loads(line) for line in image.landed.read_text().splitlines()] == messages
+    text = "\n".join(log["message"] for log in logs)
+    assert "observe mode: everything was delivered" in text and "observe: source_count" in text
+
+
+def test_a_contract_can_enforce_one_connection_while_the_image_observes(image):
+    directory = image.tmp / "volume" / "11111111-2222"
+    directory.mkdir(parents=True)
+    (directory / "contract.json").write_text(json.dumps({"mode": "enforce"}))
+    assert image.write([rec(1), state(1, count=2)], PIPELINE_GATE_MODE="observe")[0] == 3
+
+
+def test_a_misspelt_mode_stops_the_sync(image):
+    code, _, errors, _ = image.write([rec(1)], PIPELINE_GATE_MODE="observing")
+    assert code == 2 and "PIPELINE_GATE_MODE" in errors[0]["message"] and not image.landed.exists()
+
+
+def test_a_failed_destination_is_logged_with_the_receipts(image):
+    image.script.write_text("import sys; sys.stdin.read(); sys.exit(1)")
+    code, _, _, logs = image.write([rec(1), state(1, count=1), status("COMPLETE")])
+    receipts = Store(image.tmp / "volume" / "11111111-2222").receipts()
+    assert code == 4 and receipts[-1]["succeeded"] is False
+    assert any(log["message"].endswith(receipts[-1]["hash"]) for log in logs), "the sync's log anchors the receipt log"

@@ -6,7 +6,7 @@ Error text never contains record values: it ends up in receipts and logs, which 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime
 from typing import Any, Callable, Optional
 
@@ -24,11 +24,29 @@ POLICY_DEFAULTS: dict[str, Any] = {
     "max_fill_drop": 0.5,
     # "auto" blocks for overwrite streams, where a short read replaces good data, and warns for the rest.
     "on_volume_drop": "auto",
+    # Numbers this many times larger or smaller than usual suggest a change of unit, such as cents for dollars.
+    "max_value_shift": 10,
+    "on_value_shift": "auto",
+    # Payment card numbers, social security numbers or access keys in a field that has never held them.
+    "on_sensitive_data": "warn",
+    # The same primary key twice in one full copy. "auto" warns for overwrite streams; elsewhere, repeats are normal.
+    "on_duplicate_key": "auto",
     # Many connectors emit dates that do not match their declared format, so this is opt-in.
     "check_formats": False,
 }
-POLICY_CHOICES = {"on_unknown_field": {"ignore", "warn", "quarantine", "block"}, "on_volume_drop": {"auto", "ignore", "warn", "block"}}
-RULE_KEYS = {"min", "max", "enum", "pattern", "not_null"}
+POLICY_CHOICES = {
+    "on_unknown_field": {"ignore", "warn", "quarantine", "block"},
+    "on_volume_drop": {"auto", "ignore", "warn", "block"},
+    "on_value_shift": {"auto", "ignore", "warn", "block"},
+    "on_sensitive_data": {"ignore", "warn", "block"},
+    "on_duplicate_key": {"auto", "ignore", "warn", "block"},
+}
+RULES = {
+    "min": "minimum", "max": "maximum", "above": "exclusiveMinimum", "below": "exclusiveMaximum",
+    "min_length": "minLength", "max_length": "maxLength", "enum": "enum", "pattern": "pattern",
+}  # fmt: skip
+RULE_KEYS = {"not_null", *RULES}
+MODES = ("enforce", "observe")
 IGNORED_KEYWORDS = {"$schema", "$id", "title", "description", "default", "examples", "additionalProperties", "$comment", "readOnly"}
 HANDLED_KEYWORDS = {
     "type", "properties", "required", "items", "enum", "const", "format", "anyOf", "oneOf",
@@ -183,6 +201,58 @@ class StreamContract:
     fields: tuple[str, ...]
     validate: Callable[[Any], Optional[str]]
     known: frozenset[str] = field(default_factory=frozenset)
+    numeric: tuple[str, ...] = ()
+    primary_key: tuple[str, ...] = ()
+
+
+@dataclass
+class Budget:
+    """Limits on what one connection may deliver. Months are calendar months in UTC, and sizes are those of the messages as JSON."""
+
+    max_records_per_run: Optional[float] = None
+    max_gb_per_run: Optional[float] = None
+    max_records_per_month: Optional[float] = None
+    max_cost_per_month: Optional[float] = None
+    price_per_million_records: float = 0
+    price_per_gb: float = 0
+
+    def cost(self, records: int, size: int) -> float:
+        return records / 1e6 * self.price_per_million_records + size / 1e9 * self.price_per_gb
+
+    def exceeded(self, records: int, size: int, records_before: int, size_before: int) -> Optional[str]:
+        """Says which limit a sync has passed, given what the connection had delivered earlier in the month."""
+        if self.max_records_per_run is not None and records > self.max_records_per_run:
+            return f"this sync passed its limit of {self.max_records_per_run:,.0f} records"
+        if self.max_gb_per_run is not None and size > self.max_gb_per_run * 1e9:
+            return f"this sync passed its limit of {self.max_gb_per_run:g} GB"
+        if self.max_records_per_month is not None and records_before + records > self.max_records_per_month:
+            return f"this connection passed its limit of {self.max_records_per_month:,.0f} records a month"
+        if self.max_cost_per_month is not None and self.cost(records_before + records, size_before + size) > self.max_cost_per_month:
+            return f"this connection passed its limit of {self.max_cost_per_month:g} a month, by the prices in the contract"
+        return None
+
+
+def compile_budget(contract: Optional[Any]) -> Optional[Budget]:
+    raw = (contract or {}).get("budget")
+    if raw is None:
+        return None
+    known = {f.name for f in fields(Budget)}
+    if not isinstance(raw, dict) or set(raw) - known:
+        raise ContractError(f"budget may only contain {', '.join(sorted(known))}")
+    for name, value in raw.items():
+        if not _is_number(value) or not 0 <= value < float("inf"):
+            raise ContractError(f"budget: {name} must be a number, 0 or more")
+    budget = Budget(**raw)
+    if not any(name.startswith("max_") for name in raw):
+        raise ContractError("budget has no limit")
+    if budget.max_cost_per_month is not None and not (budget.price_per_million_records or budget.price_per_gb):
+        raise ContractError("budget: max_cost_per_month needs price_per_million_records or price_per_gb")
+    return budget
+
+
+def observing(contract: Optional[Any], default: bool) -> bool:
+    """Whether to report only. A connection's own contract wins over the default for the whole image."""
+    return contract["mode"] == "observe" if isinstance(contract, dict) and contract.get("mode") in MODES else default
 
 
 def sync_mode(configured: dict[str, Any]) -> str:
@@ -210,14 +280,21 @@ def _merge_policy(base: dict[str, Any], override: dict[str, Any], where: str) ->
         elif name == "min_records":
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ContractError(f"{where}: min_records must be a positive integer")
+        elif name == "max_value_shift":
+            if not _is_number(value) or not 1 < value < float("inf"):
+                raise ContractError(f"{where}: max_value_shift must be a number above 1")
         elif not _is_number(value) or not 0 <= value <= 1:
             raise ContractError(f"{where}: {name} must be between 0 and 1")
     return {**base, **override}
 
 
-def _primary_key_fields(configured: dict[str, Any]) -> list[str]:
-    pk = configured.get("primary_key") or configured["stream"].get("source_defined_primary_key") or []
-    return [path[0] for path in pk if len(path) == 1]
+def _primary_key(configured: dict[str, Any]) -> list[list[str]]:
+    return configured.get("primary_key") or configured["stream"].get("source_defined_primary_key") or []
+
+
+def _numeric(schema: Any) -> bool:
+    types = schema.get("type") if isinstance(schema, dict) else None
+    return bool({"number", "integer"} & set(types if isinstance(types, list) else [types]))
 
 
 def _build_stream(configured: dict[str, Any], base: dict[str, Any], spec: dict[str, Any], skipped: set[str]) -> StreamContract:
@@ -231,7 +308,7 @@ def _build_stream(configured: dict[str, Any], base: dict[str, Any], spec: dict[s
     properties = schema.get("properties", {})
     structural = compile_schema(schema, "", policy["check_formats"], skipped)
 
-    not_null = _primary_key_fields(configured)
+    not_null = [path[0] for path in _primary_key(configured) if len(path) == 1]
     rules: list[tuple[str, Check]] = []
     for name, rule in spec.get("rules", {}).items():
         if name not in properties:
@@ -240,7 +317,7 @@ def _build_stream(configured: dict[str, Any], base: dict[str, Any], spec: dict[s
             raise ContractError(f"{key}.{name}: unknown rule {sorted(set(rule) - RULE_KEYS)}")
         if rule.get("not_null") and name not in not_null:
             not_null.append(name)
-        translated = {{"min": "minimum", "max": "maximum"}.get(k, k): v for k, v in rule.items() if k != "not_null"}
+        translated = {RULES[k]: v for k, v in rule.items() if k != "not_null"}
         check = compile_schema(translated, name, False, skipped)
         if check:
             rules.append((name, check))
@@ -264,7 +341,14 @@ def _build_stream(configured: dict[str, Any], base: dict[str, Any], spec: dict[s
         return None
 
     # A schema that declares no properties accepts anything, so nothing in it can be "unknown".
-    return StreamContract(key, sync_mode(configured), policy, tuple(properties), validate, frozenset(properties))
+    keys = [path[0] for path in _primary_key(configured) if len(path) == 1]
+    cursors = {*(configured.get("cursor_field") or []), *(stream.get("default_cursor_field") or [])}
+    # Keys and cursors grow by themselves, so their size says nothing.
+    numeric = tuple(k for k, s in properties.items() if _numeric(s) and k not in keys and k not in cursors)
+    whole_key = tuple(keys) if len(keys) == len(_primary_key(configured)) else ()
+    return StreamContract(
+        key, sync_mode(configured), policy, tuple(properties), validate, frozenset(properties), numeric=numeric, primary_key=whole_key
+    )
 
 
 def compile_contract(catalog: Any, contract: Optional[Any] = None) -> tuple[dict[str, StreamContract], list[str]]:
@@ -272,10 +356,13 @@ def compile_contract(catalog: Any, contract: Optional[Any] = None) -> tuple[dict
     contract = contract or {}
     if not isinstance(catalog, dict) or not catalog.get("streams"):
         raise ContractError("catalog has no streams")
-    if not isinstance(contract, dict) or set(contract) - {"version", "policy", "streams"}:
-        raise ContractError("contract may only contain version, policy and streams")
+    if not isinstance(contract, dict) or set(contract) - {"version", "mode", "policy", "budget", "streams"}:
+        raise ContractError("contract may only contain version, mode, policy, budget and streams")
     if contract.get("version", 1) != 1:
         raise ContractError("unsupported contract version")
+    if contract.get("mode", "enforce") not in MODES:
+        raise ContractError(f"mode must be one of {', '.join(MODES)}")
+    compile_budget(contract)
     base = _merge_policy(POLICY_DEFAULTS, contract.get("policy", {}), "policy")
     specs = contract.get("streams", {})
     skipped: set[str] = set()

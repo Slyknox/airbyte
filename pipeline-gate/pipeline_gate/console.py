@@ -9,14 +9,15 @@ from __future__ import annotations
 import json
 import secrets
 from collections import Counter
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from pipeline_gate import vault
+from pipeline_gate import ledger, vault
 from pipeline_gate.accounts import ROLES, AccountError, Accounts, NotSignedIn
-from pipeline_gate.alerts import ACCEPTABLE, classify
+from pipeline_gate.alerts import classify
 from pipeline_gate.gate import now
 from pipeline_gate.store import Store, StoreError
 
@@ -39,14 +40,18 @@ def totals(run: dict[str, Any]) -> dict[str, int]:
     return {k: sum(s[k] for s in run["streams"].values()) for k in TOTALS}
 
 
-def result(run: dict[str, Any]) -> str:
-    return run["verdict"] if run["verdict"] != "passed" else classify(run) or "passed"
+def results(receipts: list[dict[str, Any]]) -> dict[str, str]:
+    """How each sync ended, by run. The destination's own result is logged after the gate's."""
+    destination = {r["run_id"]: r["succeeded"] for r in receipts if r["kind"] == "destination"}
 
+    def result(run: dict[str, Any]) -> str:
+        if run["verdict"] != "passed":
+            return run["verdict"]
+        if run.get("wrapped") and not destination.get(run["run_id"]):
+            return "destination_failed" if run["run_id"] in destination else "unconfirmed"
+        return classify(run) or "passed"
 
-def is_accepted(finding: dict[str, Any], stream: str, decisions: list[dict[str, Any]]) -> bool:
-    if finding["check"] not in ACCEPTABLE:
-        return False
-    return any(d["stream"] == stream and d["field"] in (None, finding.get("field")) for d in decisions)
+    return {r["run_id"]: result(r) for r in receipts if r["kind"] == "run"}
 
 
 def readable(name: str, receipts: list[dict[str, Any]]) -> str:
@@ -63,19 +68,20 @@ def overview(name: str, title: str, receipts: list[dict[str, Any]]) -> dict[str,
     runs = [r for r in receipts if r["kind"] == "run"]
     if not runs:
         return {"id": name, "title": title, "state": "empty"}
-    last = runs[-1]
-    state = result(last)
+    last, ended = runs[-1], results(receipts)
+    state = ended[last["run_id"]]
     since, streak = last["started_at"], 1
     for run in reversed(runs[:-1]):
-        if result(run) != state:
+        if ended[run["run_id"]] != state:
             break
         since, streak = run["started_at"], streak + 1
-    decisions = [r for r in receipts[receipts.index(last) :] if r["kind"] == "accept"]
-    blocks = [(key, f) for key, s in last["streams"].items() for f in s["findings"] if f["severity"] == "block"]
-    causes = [(key, f) for key, f in blocks if f["check"] != "shared_checkpoint"]
-    if state == "blocked" and causes and all(is_accepted(f, key, decisions) for key, f in causes):
+    later = ledger.after(receipts, last)
+    stops = [(key, f) for key, s in last["streams"].items() for f in s["findings"] if f["severity"] in ledger.STOPS]
+    causes = [(key, f) for key, f in stops if f["check"] != "shared_checkpoint"]
+    settled = all(f["check"] in ledger.ACCEPTABLE and not ledger.is_open(f, key, later) for key, f in causes)
+    if state in ("blocked", "observed") and causes and settled:
         state = "accepted"
-    good = next((r["finished_at"] for r in reversed(runs) if r["verdict"] == "passed"), None)
+    good = next((r["finished_at"] for r in reversed(runs) if ended[r["run_id"]] in ("passed", "warning", "quarantined")), None)
     view = {"id": name, "title": title, "state": state, "since": since, "streak": streak, "last_sync": last["finished_at"]}
     return {**view, "last_good": good, "totals": totals(last)}
 
@@ -122,21 +128,40 @@ class Console:
         view["directory"] = str(store.directory.absolute())
         view["log_problem"] = store.verify_receipts()
         view["decisions"] = [
-            {k: r.get(k) for k in ("at", "stream", "field", "reason", "by")} for r in reversed(receipts) if r["kind"] == "accept"
+            {k: r.get(k) for k in ("at", "kind", "stream", "field", "check", "rename", "reason", "by")}
+            for r in reversed(receipts)
+            if r["kind"] in ("accept", "undo_rename")
         ][:RUNS_SHOWN]
+        view["renames"] = [
+            {"stream": stream, "field": old, "rename": new}
+            for stream, renames in sorted(store.load_renames().items())
+            for new, old in sorted(renames.items())
+        ]
+        view["proposals"] = [
+            {k: p.get(k) for k in ("id", "at", "by", "stream", "check", "field", "action", "rename", "reason")}
+            for p in ledger.open_proposals(receipts)
+        ]
+        ended = results(receipts)
         view["runs"] = [
-            {"at": r["started_at"], "result": result(r), "source_error": r["source_error"], **totals(r)}
+            {"at": r["started_at"], "result": ended[r["run_id"]], "source_error": r["source_error"], **totals(r)}
             for r in reversed(runs[-RUNS_SHOWN:])
         ]
         if runs:
-            later = [r for r in receipts[receipts.index(runs[-1]) :] if r["kind"] == "accept"]
+            later = ledger.after(receipts, runs[-1])
+            view["mode"] = runs[-1].get("mode", "enforce")
             view["streams"] = [
                 {
                     "name": key,
                     **{k: s[k] for k in TOTALS},
                     "blocked": s["blocked"],
+                    "renamed": s.get("renamed", {}),
                     "findings": [
-                        {**f, "acceptable": f["check"] in ACCEPTABLE, "accepted": is_accepted(f, key, later)} for f in s["findings"]
+                        {
+                            **f,
+                            "actions": ledger.actions(f) if ledger.is_open(f, key, later) else [],
+                            "accepted": any(ledger.covers(r, key, f) for r in later),
+                        }
+                        for f in s["findings"]
                     ],
                 }
                 for key, s in runs[-1]["streams"].items()
@@ -159,19 +184,41 @@ class Console:
 
     def accept(self, name: str, body: dict[str, Any], by: str) -> None:
         stream, field, reason = body.get("stream"), body.get("field"), body.get("reason")
-        if not isinstance(stream, str) or not isinstance(reason, str) or not (field is None or isinstance(field, str)):
-            raise Problem(400, "Expected stream, field and reason.")
+        action, rename = body.get("action", "accept"), body.get("rename")
+        if not all(isinstance(v, str) for v in (stream, reason, action)) or not all(
+            v is None or isinstance(v, str) for v in (field, rename)
+        ):
+            raise Problem(400, "Expected stream, field, action and reason.")
+        assert isinstance(stream, str) and isinstance(reason, str)
+        if (action == "rename") != (rename is not None):
+            raise Problem(400, "Expected the new name with a rename, and only then.")
         if not reason.strip():
             raise Problem(400, "Say why the change is right. The reason is kept in the log.")
+        with self.changing(name) as store:
+            # Somebody may have accepted it, or another sync may have run, since the page was loaded.
+            try:
+                ledger.find(store.receipts(), stream, field, action, rename)
+            except StoreError:
+                raise Problem(409, "This block is not open any more. The page now shows the latest state.") from None
+            store.accept(stream, field, reason.strip(), now(), by, action == "allow_sensitive_data", rename)
+
+    def reject(self, name: str, proposal: str, by: str) -> None:
+        with self.changing(name) as store:
+            ledger.reject(store, proposal, now(), by)
+
+    def undo_rename(self, name: str, body: dict[str, Any], by: str) -> None:
+        stream, rename, reason = body.get("stream"), body.get("rename"), body.get("reason")
+        if not isinstance(stream, str) or not isinstance(rename, str) or not isinstance(reason, str) or not reason.strip():
+            raise Problem(400, "Say why the rename should end. The reason is kept in the log.")
+        with self.changing(name) as store:
+            store.undo_rename(stream, rename, reason.strip(), now(), by)
+
+    @contextmanager
+    def changing(self, name: str) -> Iterator[Store]:
         store = self.store(name)
         try:
             with store.lock():
-                # Somebody may have accepted it, or another sync may have run, since the page was loaded.
-                shown = next((s for s in self.connection(name).get("streams", []) if s["name"] == stream), {"findings": []})
-                open_now = [f for f in shown["findings"] if f["severity"] == "block" and f["acceptable"] and not f["accepted"]]
-                if not any(f.get("field") == field for f in open_now):
-                    raise Problem(409, "This block is not open any more. The page now shows the latest state.")
-                store.accept(stream, field, reason.strip(), now(), by)
+                yield store
         except StoreError as e:
             busy = "already using" in str(e)
             raise Problem(409, "A sync is running. Try again when it has finished." if busy else str(e)) from None
@@ -251,6 +298,14 @@ class Handler(BaseHTTPRequestHandler):
             case "POST", ["connections", connection, "accept"]:
                 only("operator")
                 console.accept(connection, body, name)
+                return console.connection(connection)
+            case "POST", ["connections", connection, "proposals", proposal, "reject"]:
+                only("operator")
+                console.reject(connection, proposal, name)
+                return console.connection(connection)
+            case "POST", ["connections", connection, "undo-rename"]:
+                only("operator")
+                console.undo_rename(connection, body, name)
                 return console.connection(connection)
         if parts[0] != "people":
             raise Problem(404, "There is nothing at this address.")

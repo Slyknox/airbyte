@@ -7,7 +7,7 @@ import pytest
 from test_connector import Image
 from test_gate import rec, state, status
 
-from pipeline_gate import console
+from pipeline_gate import agent, console
 from pipeline_gate.store import Store, StoreError
 
 
@@ -31,7 +31,11 @@ class Browser:
 
     def raw(self, method, path, body=None, **headers):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
-        headers = {"X-Console-Session": self.session, "Content-Type": "application/json", **{k.replace("_", "-"): v for k, v in headers.items()}}
+        headers = {
+            "X-Console-Session": self.session,
+            "Content-Type": "application/json",
+            **{k.replace("_", "-"): v for k, v in headers.items()},
+        }
         connection.request(method, path, None if body is None else json.dumps(body), headers)
         response = connection.getresponse()
         return response, response.read().decode()
@@ -71,7 +75,7 @@ def test_a_person_resolves_a_block_and_the_next_sync_passes(web):
     [listed] = web.call("")[1]
     assert (listed["state"], listed["streak"], listed["totals"]["withheld"]) == ("blocked", 2, 100)
     [finding] = web.call(f"/{NAME}")[1]["streams"][0]["findings"]
-    assert (finding["field"], finding["acceptable"], finding["accepted"]) == ("email", True, False)
+    assert (finding["field"], finding["actions"], finding["accepted"]) == ("email", ["accept"], False)
 
     code, view = accept(web)
     assert (code, view["state"], view["log_problem"]) == (200, "accepted", None)
@@ -93,7 +97,7 @@ def test_a_block_is_accepted_only_once_and_only_with_a_reason(web):
 def test_lost_records_cannot_be_accepted(web):
     web.syncs(GOOD, LOST)
     view = web.call(f"/{NAME}")[1]
-    assert view["state"] == "blocked" and not view["streams"][0]["findings"][0]["acceptable"]
+    assert view["state"] == "blocked" and not view["streams"][0]["findings"][0]["actions"]
     assert accept(web, field=None)[0] == 409
 
 
@@ -233,3 +237,46 @@ def test_a_damaged_connection_does_not_hide_the_others(web):
 def test_malformed_requests_are_refused(web, body):
     web.syncs(GOOD)
     assert web.call(f"/{NAME}/accept", body)[0] == 400
+
+
+RENAMED = [json.loads(json.dumps(m).replace('"email"', '"mail"')) for m in GOOD]
+
+
+def test_a_person_approves_what_an_agent_suggests_and_the_data_is_repaired(web):
+    web.syncs(GOOD, GOOD, GOOD, RENAMED)
+    tools = agent.Agent(web.root, "Helper")
+    tools.propose_decision(NAME, "users", "rename", "same values as before", "email", "mail")
+    [p] = web.call(f"/{NAME}")[1]["proposals"]
+    assert (p["by"], p["rename"], p["reason"]) == ("Helper (agent)", "mail", "same values as before")
+    body = {"stream": "users", "field": "email", "action": "rename", "rename": "mail", "reason": "checked with the source team"}
+    assert web.call(f"/{NAME}/accept", {**body, "rename": "id"})[0] == 409, "only a field that the gate itself suspects"
+    code, view = web.call(f"/{NAME}/accept", body)
+    assert (code, view["state"], view["proposals"], view["renames"][0]["rename"]) == (200, "accepted", [], "mail")
+    assert web.syncs(RENAMED) == [0]
+    landed = [json.loads(line) for line in web.image.landed.read_text().splitlines()]
+    assert landed[0]["record"]["data"]["email"] == "a@b.c"
+    assert web.call(f"/{NAME}")[1]["streams"][0]["renamed"] == {"mail to email": 100}
+    undo = {"stream": "users", "rename": "mail", "reason": "source went back"}
+    assert web.call(f"/{NAME}/undo-rename", {**undo, "reason": ""})[0] == 400
+    assert web.call(f"/{NAME}/undo-rename", undo)[1]["renames"] == []
+    assert web.syncs(RENAMED) == [3]
+
+
+def test_viewers_can_neither_reject_nor_undo(web):
+    web.syncs(GOOD, GOOD, GOOD, RENAMED)
+    agent.Agent(web.root, "Helper").propose_decision(NAME, "users", "accept", "no longer sent", "email")
+    viewer = web.add("Vera", "viewer")
+    for path, body in (("proposals/proposal-1/reject", {}), ("undo-rename", {}), ("accept", {})):
+        assert web.api(f"connections/{NAME}/{path}", body, session=viewer)[0] == 403
+    assert web.call(f"/{NAME}/proposals/proposal-1/reject", {})[1]["proposals"] == []
+
+
+def test_the_console_shows_observed_syncs_and_failed_destinations(web):
+    web.syncs(GOOD, GOOD, GOOD)
+    web.image.write(EMPTY, PIPELINE_GATE_MODE="observe")
+    view = web.call(f"/{NAME}")[1]
+    assert (view["state"], view["mode"], view["streams"][0]["findings"][0]["actions"]) == ("observed", "observe", ["accept"])
+    assert accept(web)[1]["state"] == "accepted"
+    web.image.script.write_text("import sys; sys.stdin.read(); sys.exit(1)")
+    web.syncs(GOOD)
+    assert web.call("")[1][0]["state"] == "destination_failed"

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from pipeline_gate import alerts
-from pipeline_gate.contract import ContractError, sync_mode
+from pipeline_gate.contract import MODES, ContractError, sync_mode
 from pipeline_gate.runner import BLOCKED, OK, USAGE, deliver, load_json, option, run_env, summary
 from pipeline_gate.store import Store, StoreError
 
@@ -112,6 +112,9 @@ def write(command: list[str], environ: dict[str, str]) -> int:
         raise ContractError("this connection moves records over sockets, which the gate cannot check")
     catalog = load_json(option(command, "--catalog"))
     hold = should_hold(environ.get("PIPELINE_GATE_HOLD_RUN", "auto"), catalog)
+    mode = environ.get("PIPELINE_GATE_MODE", "enforce")
+    if mode not in MODES:
+        raise ContractError(f"PIPELINE_GATE_MODE must be one of {', '.join(MODES)}, not {mode}")
     root = Path(environ.get("PIPELINE_GATE_STATE_ROOT", DEFAULT_STATE_ROOT))
     durable = on_volume(root)
     with tempfile.TemporaryDirectory() as scratch:
@@ -132,7 +135,7 @@ def write(command: list[str], environ: dict[str, str]) -> int:
             contract = str(directory / "contract.json")
         lines: list[str] = []
         with store.lock():
-            code, receipt = deliver(command, store, contract, hold=hold, durable=durable, log=lines.append)
+            code, receipt = deliver(command, store, contract, hold=hold, durable=durable, log=lines.append, observe=mode == "observe")
         for text in [*lines, *summary(receipt)]:
             emit_log("INFO", text)
         retrying = False

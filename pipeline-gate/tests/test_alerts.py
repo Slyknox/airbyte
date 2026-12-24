@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import shlex
 import smtplib
@@ -258,3 +260,57 @@ def test_damaged_memory_of_sent_alerts_is_ignored(tmp_path):
     store = Store(tmp_path)
     store.alerts_path.write_text("{")
     assert store.load_alerts() == {}
+
+
+def test_a_webhook_is_signed_and_carries_findings_but_no_values(tmp_path):
+    received = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append((self.headers["Pipeline-Gate-Signature"], self.rfile.read(int(self.headers["Content-Length"]))))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    secret = "a secret of the receiver"
+    image = Image(tmp_path)
+    (tmp_path / "volume").mkdir()
+    hook = {"url": f"http://127.0.0.1:{server.server_port}/", "secret": secret}
+    (tmp_path / "volume" / "alerts.json").write_text(json.dumps({"webhook": hook}))
+    records = [*(rec(i) for i in range(99)), rec(99, amount="SECRETVALUE"), state(1, count=100), status("COMPLETE")]
+    assert image.write(records)[0] == 0
+    [(signature, body)] = received
+    stamp, given = (part.split("=", 1)[1] for part in signature.split(","))
+    assert hmac.compare_digest(given, hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).hexdigest())
+    message = json.loads(body)
+    assert (message["event"], message["streams"]["users"]["quarantined"]) == ("quarantined", 1)
+    assert message["receipt"] in {r["hash"] for r in Store(tmp_path / "volume" / "11111111-2222").receipts()}
+    assert b"SECRETVALUE" not in body and secret.encode() not in body
+    server.shutdown()
+
+
+@pytest.mark.parametrize(
+    "hook", [{"url": "http://x"}, {"url": "ftp://x", "secret": "x" * 16}, {"url": "http://x", "secret": "short"}, "http://x"]
+)
+def test_a_webhook_without_a_usable_secret_or_address_is_refused(tmp_path, hook):
+    (tmp_path / "a.json").write_text(json.dumps({"webhook": hook}))
+    with pytest.raises(ContractError, match="webhook"):
+        alerts.load(tmp_path / "a.json")
+
+
+def test_an_observed_problem_is_reported_with_the_command_that_repairs_it(slack, tmp_path):
+    image = Image(tmp_path)
+    (tmp_path / "volume").mkdir()
+    settings = {"slack": {"webhook_url": slack.url}, "names": {"11111111-2222": "Orders"}}
+    (tmp_path / "volume" / "alerts.json").write_text(json.dumps(settings))
+    good = [*(rec(i) for i in range(100)), state(1, count=100), status("COMPLETE")]
+    for _ in range(3):
+        image.write(good)
+    image.write([json.loads(json.dumps(m).replace('"email"', '"mail"')) for m in good], PIPELINE_GATE_MODE="observe")
+    [text] = slack.texts
+    assert text.startswith("*Sync delivered, but would have been blocked: Orders*"), "the title names the connection, not the field"
+    assert "--field email --reason" in text and "--rename-from mail" in text

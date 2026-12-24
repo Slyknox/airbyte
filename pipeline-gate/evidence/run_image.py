@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from destinations import TARGETS, Target
-from run_e2e import CASES, USERS
+from run_e2e import CASES, USERS, rename_email
 
 
 def docker(*args: str, **kwargs: Any) -> subprocess.CompletedProcess:
@@ -147,6 +147,21 @@ def compare(args: argparse.Namespace, target: Target, name: str, tmp: Path, opti
         print(f"| {case} | {cells[0]} | {cells[1]} | {'yes' if good else 'NO'} |", flush=True)
         if gated[3] or plain[3]:
             reasons.append(f"{case}: plain {plain[3] or '-'} | gated {gated[3] or '-'}")
+
+    # A person approves the rename that the gate suggests, and the same data then loads with every email in place.
+    write_catalog(generation)
+    blocked = sync("gated", rename_email)[0]
+    stream = "gated.users" if target.namespace else "users"
+    decide = f"/opt/pipeline-gate/pipeline-gate accept --state-dir /local/pipeline-gate/auto-* --stream {stream} "
+    decide += "--field email --rename-from email_address --reason evidence"
+    docker("run", "--rm", "-v", f"{name}:/local", "--entrypoint", "sh", args.gated, "-c", decide, check=True)
+    write_catalog(generation + 1)
+    repaired = sync("gated", rename_email)
+    good = (blocked, *repaired[:2]) == (3, 0, (USERS, USERS)) and repaired[2] > 0
+    failures += not good
+    print(
+        f"\nRename approved, then synced again: exit, rows, rows with email: {repaired[0]}, {repaired[1]}, as expected: {'yes' if good else 'NO'}"
+    )
     print("\nWhat Airbyte is told:\n" + "\n".join(reasons))
     return 1 if failures else 0
 

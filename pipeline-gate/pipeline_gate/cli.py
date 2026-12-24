@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from pipeline_gate import alerts, connector, console, vault
+from pipeline_gate import agent, alerts, connector, console, ledger, odcs, vault
 from pipeline_gate.accounts import ROLES, AccountError, Accounts
 from pipeline_gate.contract import ContractError, compile_contract
 from pipeline_gate.gate import now
@@ -29,8 +30,9 @@ def _report(receipt: dict[str, Any]) -> None:
 def cmd_filter(args: argparse.Namespace) -> int:
     store = Store(Path(args.state_dir))
     with store.lock():
-        receipt = run_gate(sys.stdout.buffer, args.catalog, store, args.contract, log, learn=not args.no_learn)
+        receipt = run_gate(sys.stdout.buffer, args.catalog, store, args.contract, log, learn=not args.no_learn, observe=args.observe)
     _report(receipt)
+    log(f"receipt {receipt['hash']}")
     return exit_code(receipt)
 
 
@@ -43,7 +45,7 @@ def cmd_wrap(args: argparse.Namespace) -> int:
         return subprocess.run(command, check=False, env=run_env()).returncode
     store = Store(Path(args.state_dir))
     with store.lock():
-        code, receipt = deliver(command, store, args.contract, hold=args.hold_run, log=log, learn=not args.no_learn)
+        code, receipt = deliver(command, store, args.contract, hold=args.hold_run, log=log, learn=not args.no_learn, observe=args.observe)
         _report(receipt)
         if args.alerts and code in (OK, BLOCKED):
             try:
@@ -61,7 +63,7 @@ def cmd_test_alerts(args: argparse.Namespace) -> int:
     failed = False
     for channel in alerts.CHANNELS:
         if channel in settings:
-            problem = alerts.deliver(settings, channel, "Test message", "Pipeline Gate can reach you here.")
+            problem = alerts.deliver(settings, channel, "Test message", "Pipeline Gate can reach you here.", {"event": "test"})
             log(f"{channel}: {problem or 'sent'}")
             failed = failed or problem is not None
     return BLOCKED if failed else OK
@@ -161,27 +163,107 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 def cmd_accept(args: argparse.Namespace) -> int:
     store = Store(Path(args.state_dir))
     with store.lock():
-        store.accept(args.stream, args.field, args.reason, now(), "command line")
-    log(f"baseline reset for {args.stream}" + (f".{args.field}" if args.field else ""))
+        what = args.stream + (f".{args.field}" if args.field else "")
+        action = "rename" if args.rename_from else "allow_sensitive_data" if args.allow_sensitive else "accept"
+        try:
+            ledger.find(store.receipts(), args.stream, args.field, action, args.rename_from)
+        except StoreError:
+            log(f"warning: the last sync has no open finding about {what} that this fits; check the names")
+        store.accept(args.stream, args.field, args.reason, now(), "command line", args.allow_sensitive, args.rename_from)
+    if args.rename_from:
+        log(f"from the next sync, {args.rename_from} is loaded as {what}")
+    else:
+        log(f"sensitive data is allowed in {what}" if args.allow_sensitive else f"baseline reset for {what}")
+    return OK
+
+
+def cmd_renames(args: argparse.Namespace) -> int:
+    store = Store(Path(args.state_dir))
+    if args.remove:
+        if not args.stream or not args.reason:
+            raise StoreError("--remove needs --stream and --reason")
+        with store.lock():
+            store.undo_rename(args.stream, args.remove, args.reason, now(), "command line")
+        log(f"{args.stream}.{args.remove} is no longer renamed")
+    for stream, renames in sorted(store.load_renames().items()):
+        for new, old in sorted(renames.items()):
+            print(f"{stream}: {new} is loaded as {old}")
+    return OK
+
+
+def cmd_proposals(args: argparse.Namespace) -> int:
+    """Lists what agents have proposed. A person approves one here with the command it prints, or in the console."""
+    store = Store(Path(args.state_dir))
+    if args.reject:
+        with store.lock():
+            ledger.reject(store, args.reject, now(), "command line")
+        log(f"{args.reject} rejected")
+    for p in ledger.open_proposals(store.receipts()):
+        command = ["pipeline-gate", "accept", "--state-dir", args.state_dir, "--stream", p["stream"]]
+        command += ["--field", p["field"]] if p["field"] else []
+        command += ["--rename-from", p["rename"]] if p["action"] == "rename" else []
+        command += ["--allow-sensitive"] if p["action"] == "allow_sensitive_data" else []
+        # The reason is an agent's text, so it is shown as one quoted line that cannot pass for anything else.
+        print(f"{p['id']} by {p['by']}: {json.dumps(p['reason'])}\n  {shlex.join([*command, '--reason', 'why it is right'])}")
+    return OK
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    """For schedulers: only a good, finished and recent sync gives exit code 0, so that nothing is built on bad data."""
+    if args.max_age_hours is not None and not args.max_age_hours > 0:
+        raise ContractError("--max-age-hours must be above 0")
+    if not Path(args.state_dir).is_dir():
+        raise StoreError(f"{args.state_dir} is not a directory")
+    problems = ledger.problems(Store(Path(args.state_dir)).receipts(), args.max_age_hours)
+    for problem in problems:
+        log(problem)
+    log("do not use this data" if problems else "the last sync passed")
+    return BLOCKED if problems else OK
+
+
+def cmd_import_contract(args: argparse.Namespace) -> int:
+    try:
+        text = Path(args.file).read_text()
+    except (OSError, ValueError) as e:
+        raise ContractError(f"cannot read {args.file}: {e}") from None
+    contract, left = odcs.convert(text, load_json(args.catalog))
+    for item in left:
+        log(f"warning: not enforced: {item}")
+    json.dump(contract, sys.stdout, indent=2)
+    print()
+    return OK
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    agent.serve(Path(args.state_root), args.name, sys.stdin.buffer, sys.stdout.buffer)
     return OK
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
     store = Store(Path(args.state_dir))
-    problem = store.verify_receipts()
+    problem = store.verify_receipts(args.expect)
     log(problem or f"{len(store.receipts())} receipts intact")
     return BLOCKED if problem else OK
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    receipts = [r for r in Store(Path(args.state_dir)).receipts() if r["kind"] == "run"]
+    everything = Store(Path(args.state_dir)).receipts()
+    receipts = [r for r in everything if r["kind"] == "run"]
     totals = {k: sum(s[k] for r in receipts for s in r["streams"].values()) for k in ("received", "delivered", "quarantined", "withheld")}
     verdicts: dict[str, int] = {}
     for r in receipts:
         verdicts[r["verdict"]] = verdicts.get(r["verdict"], 0) + 1
-    json.dump(
-        {"runs": len(receipts), "verdicts": verdicts, "records": totals, "latest": receipts[-1] if receipts else None}, sys.stdout, indent=2
-    )
+    observed = [r for r in receipts if r["verdict"] == "passed" and r.get("mode") == "observe"]
+    would_block = sum(any(s.get("would_block") for s in r["streams"].values()) for r in observed)
+    report = {
+        "runs": len(receipts),
+        "verdicts": verdicts,
+        "observed": {"runs": len(observed), "would_have_been_blocked": would_block},
+        "checks": ledger.track_record(everything),
+        "records": totals,
+        "latest": receipts[-1] if receipts else None,
+    }
+    json.dump(report, sys.stdout, indent=2)
     print()
     return OK
 
@@ -205,6 +287,7 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--contract", help="optional contract JSON")
     for s in (f, w):
         s.add_argument("--no-learn", action="store_true", help="do not add this run to the baseline (use for backfills)")
+        s.add_argument("--observe", action="store_true", help="deliver everything, and only report what would have been held back")
     w.add_argument("--hold-run", action="store_true", help="do not start the destination until the whole sync has passed")
     w.add_argument("--alerts", help="JSON file that says where to send alerts")
     w.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND")
@@ -216,7 +299,19 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--stream", required=True)
     a.add_argument("--field")
     a.add_argument("--reason", required=True)
-    add("verify", cmd_verify, "check the receipt chain for alteration")
+    how = a.add_mutually_exclusive_group()
+    how.add_argument("--rename-from", metavar="NEW", help="the values now arrive in the field NEW; load them as --field")
+    how.add_argument("--allow-sensitive", action="store_true", help="the field may hold card numbers, social security numbers or keys")
+    n = add("renames", cmd_renames, "list the renames that are in effect, or undo one")
+    n.add_argument("--remove", metavar="NEW", help="stop renaming the field NEW")
+    n.add_argument("--stream")
+    n.add_argument("--reason")
+    o = add("proposals", cmd_proposals, "list what agents have proposed, or reject a proposal")
+    o.add_argument("--reject", metavar="ID")
+    u = add("status", cmd_status, "exit with 0 only if the last sync can be used, for schedulers")
+    u.add_argument("--max-age-hours", type=float, help="also fail if the last sync is older than this")
+    v = add("verify", cmd_verify, "check the receipt chain for alteration")
+    v.add_argument("--expect", action="append", default=[], metavar="HASH", help="a receipt hash from a sync's log, which must be there")
     add("report", cmd_report, "summarise all runs as JSON")
     c = sub.add_parser("console", help="show every connection in a web page on this machine")
     c.set_defaults(fn=cmd_console)
@@ -236,6 +331,14 @@ def parser() -> argparse.ArgumentParser:
     k.add_argument("--role", choices=ROLES, help="viewer for a new person, unchanged for an existing one")
     k.add_argument("--port", type=int, default=8700)
     k.add_argument("--url")
+    i = sub.add_parser("import-contract", help="turn an Open Data Contract Standard file into a contract for the gate")
+    i.set_defaults(fn=cmd_import_contract)
+    i.add_argument("file")
+    i.add_argument("--catalog", required=True, help="configured catalog")
+    m = sub.add_parser("mcp", help="let an AI agent look into blocked syncs and propose decisions, over stdin and stdout")
+    m.set_defaults(fn=cmd_mcp)
+    m.add_argument("--state-root", required=True, help="directory that holds the state directories of all connections")
+    m.add_argument("--name", default="AI", help="name of the agent, for the log")
     t = sub.add_parser("test-alerts", help="send a test message to every channel in an alerts file")
     t.set_defaults(fn=cmd_test_alerts)
     t.add_argument("--alerts", required=True)

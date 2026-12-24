@@ -58,6 +58,8 @@ code { overflow-wrap: anywhere; }
 .state { font-weight: 600; }
 .panel { background: var(--panel); border-radius: 12px; padding: 24px; display: grid; gap: 20px; }
 .finding { display: grid; gap: 8px; }
+.proposal { border-left: 3px solid var(--hold-fill); padding-left: 14px; display: grid; gap: 10px; }
+blockquote { margin: 0; overflow-wrap: anywhere; }
 .finding + .finding { border-top: 1px solid var(--line); padding-top: 20px; }
 /* The gate: what the source sent, and on the far side of the bar where each record went. */
 .strip { display: grid; grid-template-columns: minmax(90px, 1fr) 6px minmax(0, 3fr); gap: 0 12px; align-items: center; }
@@ -116,10 +118,11 @@ const when = (t) => new Date(t).toLocaleString(undefined, { dateStyle: "medium",
 
 const STATES = {
   blocked: ["Blocked", "stop"], destination_failed: ["Destination failed", "stop"], unreadable: ["Cannot be read", "stop"],
-  accepted: ["Accepted, waiting for the next sync", "hold"], quarantined: ["Passed, some records quarantined", "hold"],
-  warning: ["Passed with a warning", "hold"], passed: ["Passed the checks", "go"], empty: ["No syncs yet", "soft"],
+  accepted: ["Accepted, waiting for the next sync", "hold"], observed: ["Delivered, but would have been blocked", "hold"], quarantined: ["Passed, some records quarantined", "hold"],
+  warning: ["Passed with a warning", "hold"], unconfirmed: ["Waiting for the destination", "soft"], passed: ["Passed the checks", "go"], empty: ["No syncs yet", "soft"],
 };
 const ORDER = Object.keys(STATES);
+const STOPS = ["block", "observe"];
 
 // What each check means and what to do about it, for somebody who did not set up the gate.
 const CHECKS = {
@@ -130,6 +133,10 @@ const CHECKS = {
   invalid_rate: () => ["Too many records do not fit the schema", "Look at the quarantined records below. Correct them at the source, or refresh the schema in Airbyte if the source has changed. Then sync again."],
   unknown_field: (f) => [`${f.field || "A field"} is missing from the schema`, f.severity === "block" ? "Refresh the schema in Airbyte, then sync again." : "Refresh the schema in Airbyte to start loading it."],
   quarantine_unavailable: () => ["There is nowhere safe to keep invalid records", "Give the connector a disk that outlives a sync. Then sync again."],
+  value_shift: (f) => [`${f.field || "A number"} has changed in size`, "Often the unit has changed, for example from dollars to cents. If this is a mistake, fix it at the source and sync again."],
+  sensitive_data: (f) => [`Sensitive data in ${f.field || "a field"}`, "It has not been there before. Remove it at the source, or leave the field out of the connection in Airbyte."],
+  duplicate_key: () => ["The same primary key arrives more than once", "Look at the source, or at the primary key that is set in Airbyte."],
+  budget: () => ["The spending limit is reached", "Raise the limit in the connection's contract, or wait for the next month if it is a monthly one."],
   shared_checkpoint: () => ["Held back because of another stream", "This stream had no problem of its own. It passes once the other stream does."],
   record: () => ["Some records do not fit the schema", "The other records were delivered. Correct these at the source."],
 };
@@ -139,7 +146,7 @@ const ROLES = {
   operator: "Also accepts changes and opens quarantined records",
   admin: "Also manages people",
 };
-let session = "", me = null, screen = "connections", list = [], detail = null, selected = null, shown = "", form = null, open = {};
+let session = "", me = null, screen = "connections", list = [], detail = null, selected = null, shown = "", form = null, open = {}, note = "";
 
 class SignedOut extends Error {}
 async function api(path, body) {
@@ -180,21 +187,30 @@ function strip(s) {
 }
 
 function acceptance(stream, f) {
-  if (f.accepted) return h("p", { class: "state hold" }, "Accepted. The next sync will let it through and learn from it.");
-  if (!f.acceptable || f.severity !== "block") return null;
+  if (f.accepted) return h("p", { class: "state hold" }, "Decided. The next sync follows the decision.");
+  if (!f.actions.length) return null;
   if (me.role === "viewer") return h("p", {}, "If the change is intended, an operator or an admin can accept it.");
-  const id = JSON.stringify([detail.id, stream, f.field]);
-  const what = f.field ? `an empty ${f.field}` : "this number of records";
+  const id = JSON.stringify([detail.id, stream, f.check, f.field]);
   if (!form || form.id !== id) {
-    return h("div", { class: "buttons" }, h("button", { class: "action", type: "button", onclick: () => { form = { id, reason: "", error: "" }; draw(); $("reason").focus(); } },
-      "This change is intended"));
+    const begin = (label, action, rename, main) => h("button", { class: main ? "action" : "quiet", type: "button",
+      onclick: () => { form = { id, action, rename, reason: "", error: "" }; draw(); $("reason").focus(); } }, label);
+    return h("div", { class: "buttons" }, f.actions.flatMap((action) => action === "rename"
+      ? f.candidates.map((c) => begin(`Load ${c} as ${f.field}`, action, c, true))
+      : begin(action === "accept" ? "This change is intended" : "This field may hold it", action, undefined, !f.actions.includes("rename"))).reverse());
   }
+  const learn = { field_vanished: `an empty ${f.field}`, value_shift: `the new size of ${f.field}` }[f.check];
+  const effect = {
+    rename: `From the next sync, values that arrive as ${form.rename} are loaded as ${f.field}, so nothing downstream has to change.`,
+    allow_sensitive_data: `The gate will not report card numbers, social security numbers or access keys in ${f.field} again.`,
+    accept: f.field ? `The gate will treat ${learn} as normal and learn ${f.field} again.`
+      : `The gate will forget what is normal for ${stream}, fields included, and learn it again. Until it has seen a few syncs, it cannot spot unusual changes in this stream.`,
+  }[form.action];
   const submit = async (event) => {
     event.preventDefault();
     if (form.busy) return;
     form.busy = true; form.error = ""; draw();
     try {
-      detail = await api(at(detail.id) + "/accept", { stream, field: f.field || null, reason: form.reason });
+      detail = await api(at(detail.id) + "/accept", { stream, field: f.field || null, reason: form.reason, action: form.action, rename: form.rename });
       form = null;
       await refresh();
       draw();
@@ -208,18 +224,31 @@ function acceptance(stream, f) {
   return h("form", { onsubmit: submit },
     h("label", { for: "reason" }, "Why is it right?"),
     (() => { const i = h("input", { id: "reason", maxlength: 500, autocomplete: "off", required: true, "aria-describedby": "effect", oninput: (e) => { form.reason = e.target.value; } }); i.value = form.reason; return i; })(),
-    h("p", { id: "effect", class: "small soft" }, f.field
-      ? `The gate will treat ${what} as normal and learn ${f.field} again. Your reason is kept in the log.`
-      : `The gate will forget what is normal for ${stream}, fields included, and learn it again. Until it has seen a few syncs, it cannot spot unusual changes in this stream. Your reason is kept in the log.`),
+    h("p", { id: "effect", class: "small soft" }, `${effect} Your reason is kept in the log.`),
     form.error ? h("p", { class: "stop", role: "alert" }, form.error) : null,
-    h("div", { class: "buttons" }, h("button", { class: "action", disabled: form.busy }, "Accept the change"),
+    h("div", { class: "buttons" }, h("button", { class: "action", disabled: form.busy }, form.action === "rename" ? "Rename from now on" : form.action === "accept" ? "Accept the change" : "Allow it"),
       h("button", { class: "quiet", type: "button", onclick: () => { form = null; draw(); } }, "Cancel")));
+}
+
+// What an agent suggests is shown as a quote. Approving it opens the same form as deciding by oneself.
+function suggestion(stream, f) {
+  const p = detail.proposals.find((x) => x.stream === stream && x.check === f.check && (x.field || null) === (f.field || null));
+  if (!p || f.accepted) return null;
+  const text = { accept: "accepting this change", rename: `loading ${p.rename} as ${p.field}`, allow_sensitive_data: `allowing this data in ${p.field}` }[p.action];
+  const reject = async () => {
+    try { detail = await api(`${at(detail.id)}/proposals/${encodeURIComponent(p.id)}/reject`, {}); note = ""; await refresh(); }
+    catch (e) { if (e instanceof SignedOut) return; note = e.message; }
+    draw();
+  };
+  return h("div", { class: "proposal" }, h("p", {}, h("b", {}, p.by), ` suggests ${text}:`), h("blockquote", {}, p.reason),
+    me.role === "viewer" ? null : h("div", { class: "buttons" }, h("button", { class: "quiet", type: "button", onclick: reject }, "Reject the suggestion")),
+    note ? h("p", { class: "stop", role: "alert" }, note) : null);
 }
 
 function finding(stream, f) {
   const [title, advice] = (CHECKS[f.check] || (() => [f.check, ""]))(f);
   return h("div", { class: "finding" }, h("h3", {}, title), h("p", {}, f.field ? f.detail : f.detail[0].toUpperCase() + f.detail.slice(1), "."),
-    f.accepted ? null : h("p", { class: "soft" }, advice), acceptance(stream, f));
+    f.accepted ? null : h("p", { class: "soft" }, advice), suggestion(stream, f), acceptance(stream, f));
 }
 
 function streamPanel(s) {
@@ -229,7 +258,9 @@ function streamPanel(s) {
     const id = f.severity === "quarantine" ? "record" : JSON.stringify([f.check, f.field, f.detail]);
     return !seen.has(id) && seen.add(id);
   }).map((f) => (f.severity === "quarantine" ? { ...f, detail: `${many(s.quarantined || s.findings.length, s.quarantined ? "record" : "error")} set aside` } : f));
-  return h("div", { class: "panel" }, h("h2", {}, s.name), strip(s), findings.sort((a, b) => (b.severity === "block") - (a.severity === "block")).map((f) => finding(s.name, f)));
+  return h("div", { class: "panel" }, h("h2", {}, s.name), strip(s),
+    Object.entries(s.renamed).map(([change, n]) => h("p", { class: "soft" }, detail.mode === "observe" ? `Would have renamed ${change} in ${many(n, "record")}.` : `Renamed ${change} in ${many(n, "record")}.`)),
+    findings.sort((a, b) => STOPS.includes(b.severity) - STOPS.includes(a.severity)).map((f) => finding(s.name, f)));
 }
 
 function sentence(c) {
@@ -238,6 +269,8 @@ function sentence(c) {
   return {
     blocked: lasting + good, accepted: "Start the sync again in Airbyte, or wait for the next one. " + good,
     destination_failed: `The destination stopped during the sync of ${when(c.last_sync)}. Look at its log in Airbyte. ` + good,
+    observed: `The gate is in observe mode, so the sync of ${when(c.last_sync)} was delivered as it came. With the gate enforcing, it would have been blocked. ` + good,
+    unconfirmed: `The gate passed the sync of ${when(c.last_sync)}. The destination has not confirmed yet that it finished.`,
     empty: "This page fills in after the first sync.", unreadable: c.error,
   }[c.state] || `The last sync finished ${when(c.last_sync)}.`;
 }
@@ -272,11 +305,32 @@ function recent(c) {
       ["received", "delivered", "quarantined", "withheld"].map((k) => h("td", { class: "num" }, number(r[k])))))))));
 }
 
+function decided(d) {
+  const what = d.field ? `${d.stream}: ${d.field}` : d.stream;
+  if (d.kind === "undo_rename") return `${what}, no longer loaded from ${d.rename}`;
+  return d.rename ? `${what}, loaded from ${d.rename}` : d.check === "sensitive_data" ? `${what}, may hold sensitive data` : what;
+}
+
+function renames(c) {
+  if (!c.renames.length) return null;
+  const undo = async (r) => {
+    const reason = window.prompt(`Why should ${r.rename} no longer be loaded as ${r.field}?`);
+    if (!reason) return;
+    try { detail = await api(at(c.id) + "/undo-rename", { stream: r.stream, rename: r.rename, reason }); note = ""; await refresh(); }
+    catch (e) { if (e instanceof SignedOut) return; note = e.message; }
+    draw();
+  };
+  return h("section", {}, h("h2", {}, "Renamed fields"), note ? h("p", { class: "stop", role: "alert" }, note) : null, h("div", { class: "scroll" }, h("table", {},
+    h("thead", {}, h("tr", {}, h("th", {}, "Stream"), h("th", {}, "Arrives as"), h("th", {}, "Loaded as"), h("th", {}))),
+    h("tbody", {}, c.renames.map((r) => h("tr", {}, h("td", {}, r.stream), h("td", {}, r.rename), h("td", {}, r.field),
+      h("td", {}, me.role === "viewer" ? null : h("button", { class: "quiet", type: "button", onclick: () => undo(r) }, "Stop renaming"))))))));
+}
+
 function decisions(c) {
   if (!c.decisions.length) return null;
-  return h("section", {}, h("h2", {}, "Accepted changes"), h("div", { class: "scroll" }, h("table", {},
+  return h("section", {}, h("h2", {}, "Decisions"), h("div", { class: "scroll" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", {}, "What"), h("th", {}, "Who"), h("th", {}, "Why"))),
-    h("tbody", {}, c.decisions.map((d) => h("tr", {}, h("td", { class: "when" }, when(d.at)), h("td", {}, d.field ? `${d.stream}: ${d.field}` : d.stream), h("td", {}, d.by || "Not recorded"), h("td", {}, d.reason)))))));
+    h("tbody", {}, c.decisions.map((d) => h("tr", {}, h("td", { class: "when" }, when(d.at)), h("td", {}, decided(d)), h("td", {}, d.by || "Not recorded"), h("td", {}, d.reason)))))));
 }
 
 function draw() {
@@ -287,10 +341,10 @@ function draw() {
   $("main").replaceChildren(...[
     h("header", { class: "finding" }, h("p", { class: "state " + STATES[c.state][1] }, STATES[c.state][0]), h("h1", { id: "title", tabindex: -1 }, c.title), h("p", {}, sentence(c))),
     c.streams ? h("section", {}, h("h2", {}, "Last sync"), bad.concat(fine).map(streamPanel)) : null,
-    quarantine(c), recent(c), decisions(c),
+    quarantine(c), renames(c), recent(c), decisions(c),
     h("footer", { class: "small soft" },
       h("p", { class: c.log_problem ? "stop state" : "" }, c.log_problem ? `The log has been changed by hand: ${c.log_problem}.` : "The log is intact: no entry has been edited."),
-      h("p", {}, "This page shows what the gate decided. Whether the destination then finished is shown in Airbyte."),
+      h("p", {}, c.mode === "observe" ? "Observe mode: everything is delivered, and the gate only reports what it would have done." : "This page shows what the gate decided."),
       h("p", {}, "Kept in ", h("code", {}, c.directory))),
   ].filter(Boolean));
   if (focused !== null && $("reason")) { $("reason").focus(); $("reason").setSelectionRange(focused, focused); }
@@ -302,7 +356,7 @@ function message(title, text) {
 }
 
 async function choose(id) {
-  selected = id; form = null; detail = null; shown = ""; screen = "connections";
+  selected = id; form = null; note = ""; detail = null; shown = ""; screen = "connections";
   remember(id);
   await refresh();
 }
